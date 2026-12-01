@@ -1,6 +1,8 @@
 import hashlib
 from pathlib import Path
 
+import pytest
+
 from models.product import Product
 from models.scraping.scraped_product import ScrapedProduct
 from services.scraping.product_gallery_sync_service import (
@@ -59,6 +61,293 @@ def _candidate(url, position):
         "generic": False,
         "gallery": True,
     }
+
+
+def test_gallery_refresh_keeps_accepted_images_and_stages_new_ones(
+    monkeypatch, tmp_path,
+):
+    import services.scraping.product_gallery_sync_service as module
+
+    monkeypatch.setattr(
+        module,
+        "resolve_data_path",
+        lambda value: Path(value) if Path(value).is_absolute() else tmp_path / value,
+    )
+    monkeypatch.setattr(module, "IMAGE_PRODUCTS_DIR", Path("data/images/products"))
+    code = "FB-4100"
+    old_url = "https://site.test/uploads/FB-4100-old.webp"
+    removed_url = "https://site.test/uploads/FB-4100-removed.webp"
+    new_url = "https://site.test/uploads/FB-4100-new.webp"
+    product_dir = tmp_path / "data/images/products" / code
+    product_dir.mkdir(parents=True)
+    old_path = product_dir / f"{code}-01.webp"
+    removed_path = product_dir / f"{code}-02.webp"
+    old_path.write_bytes(image_bytes("WEBP", (10, 20, 30)))
+    removed_path.write_bytes(image_bytes("WEBP", (40, 50, 60)))
+    existing = Product(
+        code=code,
+        name="Producto",
+        image_url=old_url,
+        image_path=f"data/images/products/{code}/{code}-01.webp",
+        gallery_images=[
+            {"url": old_url, "image_path": f"data/images/products/{code}/{code}-01.webp", "position": 1},
+            {"url": removed_url, "image_path": f"data/images/products/{code}/{code}-02.webp", "position": 2},
+        ],
+    )
+
+    class Review(FakeReviewService):
+        def stage_candidates(self, downloader, review_code, candidates):
+            del downloader, review_code
+            return [
+                {"url": item["url"], "path": "image_review_staging/new.webp",
+                 "hash": hashlib.sha256(image_bytes("WEBP", (70, 80, 90))).hexdigest(),
+                 "generic": False}
+                for item in candidates
+            ]
+
+        def discard_staged(self, path):
+            raise AssertionError(f"Unexpected duplicate: {path}")
+
+    review = Review(FakeRepository([existing]))
+    product = ScrapedProduct(code=code, name="Producto", image_url=old_url)
+    product.image_candidates = [
+        {**_candidate(new_url, 1), "gallery_container": True},
+    ]
+    product.image_candidates_source = "detail"
+    product.source_gallery_urls = [new_url]
+    product.source_gallery_verified = True
+    service = ProductGallerySyncService(
+        browser=object(),
+        product_extractor=object(),
+        image_downloader=object(),
+        review_service=review,
+    )
+
+    synced = service.sync_products([product])[0]
+
+    assert [image["url"] for image in synced.gallery_images] == [
+        old_url, removed_url,
+    ]
+    assert synced.image_url == old_url
+    assert review.registered[0]["candidate_options"][0]["url"] == new_url
+    assert review.registered[0]["current_url"] == old_url
+    assert removed_path.exists()
+
+
+@pytest.mark.parametrize("already_in_catalog", [False, True])
+def test_new_product_gallery_review_includes_its_primary_image(
+    already_in_catalog,
+):
+    primary = "https://site.test/uploads/primary.webp"
+    additional = "https://site.test/uploads/additional.webp"
+    existing = [Product(code="FB-1102", name="Producto nuevo")]
+    review = FakeReviewService(FakeRepository(
+        existing if already_in_catalog else [],
+    ))
+
+    def stage_candidates(_downloader, _code, candidates):
+        return [
+            {
+                **candidate,
+                "path": f"image_review_staging/{index}.webp",
+                "hash": f"hash-{index}",
+            }
+            for index, candidate in enumerate(candidates, start=1)
+        ]
+
+    review.stage_candidates = stage_candidates
+    product = ScrapedProduct(
+        code="FB-1102", name="Producto nuevo", image_url="",
+    )
+    product.pending_primary_image_url = primary
+    product.image_candidates_source = "detail"
+    product.image_candidates = [
+        {**_candidate(primary, 1), "gallery_container": True},
+        {**_candidate(additional, 2), "gallery_container": True},
+    ]
+    service = ProductGallerySyncService(
+        browser=object(), product_extractor=object(),
+        image_downloader=object(), review_service=review,
+    )
+
+    synced = service.sync_products([product])[0]
+
+    assert synced.image_url == ""
+    assert [
+        option["url"] for option in review.registered[0]["candidate_options"]
+    ] == [primary, additional]
+
+
+def test_gallery_review_keeps_fresh_primary_validation_metadata(
+    monkeypatch, tmp_path,
+):
+    import services.scraping.product_gallery_sync_service as module
+
+    monkeypatch.setattr(
+        module, "resolve_data_path",
+        lambda value: Path(value) if Path(value).is_absolute() else tmp_path / value,
+    )
+    monkeypatch.setattr(module, "IMAGE_PRODUCTS_DIR", Path("data/images/products"))
+    image_path = "data/images/products/FB-1102/FB-1102-01.webp"
+    saved = tmp_path / image_path
+    saved.parent.mkdir(parents=True)
+    payload = image_bytes("WEBP", (30, 60, 90))
+    saved.write_bytes(payload)
+    image_hash = hashlib.sha256(payload).hexdigest()
+    existing = Product(
+        code="FB-1102", name="Producto", image_url="https://site.test/main.webp",
+        image_path=image_path, image_hash=image_hash,
+        image_etag='"old"', image_checked_at="2026-11-18T00:00:00+00:00",
+    )
+    incoming = ScrapedProduct(
+        code=existing.code, name=existing.name,
+        image_url=existing.image_url, image_path=image_path,
+        image_hash=image_hash, image_etag='"new"',
+        image_checked_at="2026-11-26T00:00:00+00:00",
+    )
+    review = FakeReviewService(FakeRepository([existing]))
+    review.stage_candidates = lambda *_args, **_kwargs: []
+
+    synced = ProductGallerySyncService(
+        browser=object(), product_extractor=object(),
+        image_downloader=object(), review_service=review,
+    ).sync_products([incoming])[0]
+
+    assert synced.image_etag == '"new"'
+    assert synced.image_checked_at == "2026-11-26T00:00:00+00:00"
+
+
+def test_gallery_refresh_preserves_manually_selected_primary_source(
+    monkeypatch, tmp_path,
+):
+    import services.scraping.product_gallery_sync_service as module
+
+    monkeypatch.setattr(
+        module, "resolve_data_path",
+        lambda value: Path(value) if Path(value).is_absolute() else tmp_path / value,
+    )
+    monkeypatch.setattr(module, "IMAGE_PRODUCTS_DIR", Path("data/images/products"))
+    image_path = "data/images/products/FB-1100/FB-1100-01.png"
+    saved = tmp_path / image_path
+    saved.parent.mkdir(parents=True)
+    payload = image_bytes("PNG", (30, 60, 90))
+    saved.write_bytes(payload)
+    image_hash = hashlib.sha256(payload).hexdigest()
+    existing = Product(
+        code="FB-1100", name="Producto", image_path=image_path,
+        image_hash=image_hash,
+        gallery_images=[{
+            "url": "", "image_path": image_path, "image_hash": image_hash,
+            "position": 1, "source": "manual",
+        }],
+    )
+    review = FakeReviewService(FakeRepository([existing]))
+    review.stage_candidates = lambda *_args, **_kwargs: []
+    incoming = ScrapedProduct(code="FB-1100", name="Producto")
+
+    synced = ProductGallerySyncService(
+        browser=object(), product_extractor=object(),
+        image_downloader=object(), review_service=review,
+    ).sync_products([incoming])[0]
+
+    assert module.resolve_data_path(synced.image_path) == saved
+    assert synced.gallery_images[0]["source"] == "manual"
+    assert saved.read_bytes() == payload
+
+
+@pytest.mark.parametrize("generic_url", [
+    "https://site.test/uploads/woocommerce-placeholder.png",
+    "https://site.test/uploads/site-logo.webp",
+])
+def test_generic_source_preserves_current_image_and_gallery(
+    monkeypatch, tmp_path, generic_url,
+):
+    import scrapers.images.product_image_storage as storage_module
+    import services.scraping.product_gallery_sync_service as module
+
+    monkeypatch.setattr(
+        module,
+        "resolve_data_path",
+        lambda value: Path(value) if Path(value).is_absolute() else tmp_path / value,
+    )
+    monkeypatch.setattr(module, "IMAGE_PRODUCTS_DIR", Path("data/images/products"))
+    monkeypatch.setattr(
+        storage_module,
+        "to_data_relative_path",
+        lambda value: str(Path(value).resolve().relative_to(tmp_path)).replace("\\", "/"),
+    )
+    code = "FB-3017"
+    old_url = "https://site.test/uploads/Nuevo-Producto.png"
+    image_path = f"data/images/products/{code}/{code}-01.png"
+    saved = tmp_path / image_path
+    saved.parent.mkdir(parents=True)
+    saved.write_bytes(image_bytes("PNG", (80, 90, 100)))
+    existing = Product(
+        code=code,
+        name="Producto",
+        image_url=old_url,
+        image_path=image_path,
+        gallery_images=[{"url": old_url, "image_path": image_path, "position": 1}],
+    )
+    review = FakeReviewService(FakeRepository([existing]))
+    review.stage_candidates = lambda *_args, **_kwargs: []
+    incoming = ScrapedProduct(code=code, name="Producto", image_url=generic_url)
+    incoming.image_candidates_source = "detail"
+    incoming.image_candidates = [{
+        "url": generic_url,
+        "generic": True,
+        "gallery": True,
+        "gallery_container": True,
+    }]
+    incoming.source_gallery_urls = [generic_url]
+    incoming.source_gallery_verified = True
+
+    synced = ProductGallerySyncService(
+        browser=object(), product_extractor=object(),
+        image_downloader=object(), review_service=review,
+    ).sync_products([incoming])[0]
+
+    assert synced.image_url == old_url
+    assert synced.image_path == image_path
+    assert [image["url"] for image in synced.gallery_images] == [old_url]
+    assert saved.is_file()
+    assert review.registered == []
+
+
+def test_gallery_refresh_preserves_existing_images_without_verified_source(
+    monkeypatch, tmp_path,
+):
+    import services.scraping.product_gallery_sync_service as module
+
+    monkeypatch.setattr(
+        module,
+        "resolve_data_path",
+        lambda value: Path(value) if Path(value).is_absolute() else tmp_path / value,
+    )
+    monkeypatch.setattr(module, "IMAGE_PRODUCTS_DIR", Path("data/images/products"))
+    code = "FB-4101"
+    url = "https://site.test/uploads/FB-4101.webp"
+    image_path = f"data/images/products/{code}/{code}-01.webp"
+    saved = tmp_path / image_path
+    saved.parent.mkdir(parents=True)
+    saved.write_bytes(image_bytes("WEBP", (10, 20, 30)))
+    existing = Product(
+        code=code, name="Producto", image_url=url, image_path=image_path,
+        gallery_images=[{"url": url, "image_path": image_path, "position": 1}],
+    )
+    review = FakeReviewService(FakeRepository([existing]))
+    review.stage_candidates = lambda *args, **kwargs: []
+    incoming = ScrapedProduct(code=code, name="Producto", image_url=url)
+    incoming.image_candidates_source = "detail"
+
+    synced = ProductGallerySyncService(
+        browser=object(), product_extractor=object(),
+        image_downloader=object(), review_service=review,
+    ).sync_products([incoming])[0]
+
+    assert synced.image_url == url
+    assert [image["url"] for image in synced.gallery_images] == [url]
+    assert saved.is_file()
 
 
 def test_product_gallery_sync_downloads_new_gallery_images(

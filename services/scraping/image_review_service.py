@@ -9,9 +9,10 @@ import re
 import shutil
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 
 import requests
 
@@ -29,12 +30,14 @@ from scrapers.images.image_paths import (
 from scrapers.images.image_validation import (
     file_extension_matches,
     identify_image_file,
+    is_blank_image_file,
 )
 from scrapers.images.product_image_storage import store_image_in_product_group
 
 QUEUE_PATH = DATA_DIR / "image_review_queue.json"
 STAGING_DIR = DATA_DIR / "image_review_staging"
 _QUEUE_LOCK = Lock()
+_STAGING_DOWNLOAD_LIMIT = BoundedSemaphore(16)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -51,6 +54,10 @@ class ImageReviewService:
         self.image_cleanup = image_cleanup
         self._lock = _QUEUE_LOCK
         self._active_batch: str | None = None
+
+    @property
+    def staging_dir(self) -> Path:
+        return STAGING_DIR
 
     def _cleanup_unused_images(self) -> None:
         """Remove files made unreferenced only after the catalog has persisted."""
@@ -104,8 +111,7 @@ class ImageReviewService:
                     record.get("batch_id") == batch_id
                     and record.get("status") == "staged"
                 ):
-                    if str(record.get("kind", "replacement")) != "gallery":
-                        self._remove_all_staged_candidates(record)
+                    self._remove_all_staged_candidates(record)
                     changed = True
                     continue
                 retained.append(record)
@@ -137,33 +143,69 @@ class ImageReviewService:
         max_candidates: int | None = None,
     ) -> list[dict]:
         """Descarga candidatos únicos para revisión, sin descartar tipos genéricos."""
-        staged: list[dict] = []
         seen_urls: set[str] = set()
+        # The primary-image pass may already have downloaded these bytes in
+        # this same run. Reuse its reviewed staging file for the gallery pass.
+        with self._lock:
+            reusable = {
+                str(option.get("url", "") or "").strip().casefold(): option
+                for record in self._read()
+                if str(record.get("code", "")).casefold() == str(code).casefold()
+                and record.get("status") in {"pending", "staged"}
+                and bool(self._active_batch)
+                and record.get("batch_id") == self._active_batch
+                for option in list(record.get("candidate_options", []) or [])
+            }
         candidate_items = list(candidates or [])
         if max_candidates is not None:
             candidate_items = candidate_items[: max(int(max_candidates), 1)]
+        unique_items: list[dict] = []
         for candidate in candidate_items:
             url = str(candidate.get("url", "") or "").strip()
             if not url or url.casefold() in seen_urls:
                 continue
             seen_urls.add(url.casefold())
+            unique_items.append(candidate)
+
+        def stage_one(candidate: dict) -> dict | None:
+            url = str(candidate.get("url", "") or "").strip()
+            prior = reusable.get(url.casefold())
+            prior_path = (
+                self._resolve_staged_path(str(prior.get("path", "") or ""))
+                if prior is not None else None
+            )
             try:
-                downloaded = self.stage_candidate(downloader, code, url)
+                if (
+                    prior is not None
+                    and prior_path is not None
+                    and prior_path.is_file()
+                    and ImageDownloader.hash_file(prior_path)
+                    == str(prior.get("hash", "") or "")
+                ):
+                    downloaded = {
+                        "image_path": str(prior.get("path", "") or ""),
+                        "image_hash": str(prior.get("hash", "") or ""),
+                    }
+                else:
+                    with _STAGING_DOWNLOAD_LIMIT:
+                        downloaded = self.stage_candidate(downloader, code, url)
             except (
                 OSError,
                 ValueError,
                 RuntimeError,
                 requests.exceptions.RequestException,
             ):
-                continue
-            staged.append(
-                {
+                return None
+            return {
                     "url": url,
                     "path": str(downloaded.get("image_path", "") or ""),
                     "hash": str(downloaded.get("image_hash", "") or ""),
                     "score": int(candidate.get("score", 0) or 0),
                     "exact_code": bool(candidate.get("exact_code", False)),
-                    "generic": bool(candidate.get("generic", False)),
+                    "generic": bool(candidate.get("generic", False))
+                    or is_blank_image_file(
+                        resolve_data_path(str(downloaded.get("image_path", "") or ""))
+                    ),
                     "source": str(candidate.get("source", "") or ""),
                     "source_page_url": str(
                         candidate.get(
@@ -175,8 +217,13 @@ class ImageReviewService:
                         candidate.get("extraction_source", "") or ""
                     ),
                 }
-            )
-        return staged
+
+        if len(unique_items) < 2:
+            return [item for candidate in unique_items if (item := stage_one(candidate))]
+        # Several images on one new product must not block one another. The
+        # shared semaphore keeps total image HTTP concurrency bounded.
+        with ThreadPoolExecutor(max_workers=min(4, len(unique_items))) as executor:
+            return [item for item in executor.map(stage_one, unique_items) if item]
 
 
     @staticmethod
@@ -823,11 +870,21 @@ class ImageReviewService:
                 if (
                     same_code
                     and same_hash
+                    and str(record.get("kind", "replacement")) == normalized_kind
                     and record.get("status") in {"pending", "resolved", "staged"}
                     and same_batch
                 ):
-                    if normalized_kind != "gallery":
-                        self._remove_staged_file(candidate_path)
+                    existing_paths = {
+                        str(option.get("path", "") or "")
+                        for option in list(record.get("candidate_options", []) or [])
+                    }
+                    self._remove_staged_candidates_except(
+                        {
+                            "candidate_options": candidate_options or [],
+                            "candidate_path": candidate_path,
+                        },
+                        existing_paths,
+                    )
                     return None
 
             options: list[dict] = []
@@ -1034,14 +1091,17 @@ class ImageReviewService:
                     == normalized_code
                     and existing_record.get("status") in {"pending", "staged"}
                 ):
-                    if str(existing_record.get("kind", "replacement")) != "gallery":
-                        self._remove_staged_candidates_except(
-                            existing_record,
-                            protected_paths,
-                        )
+                    self._remove_staged_candidates_except(
+                        existing_record,
+                        protected_paths,
+                    )
                     existing_record["status"] = "resolved"
                     existing_record["resolution"] = "superseded"
                     existing_record["updated_at"] = self._now()
+                    self._mark_observations_not_queued(
+                        list(existing_record.get("observation_keys", []) or []),
+                        reason="superseded",
+                    )
 
             now = self._now()
             record = {
@@ -1073,6 +1133,49 @@ class ImageReviewService:
 
     def pending(self) -> list[dict]:
         return self._available({"pending"})
+
+    def reconcile_gallery_source(self, code: str, source_urls: set[str]) -> None:
+        """Retire pending gallery candidates absent from a verified source page."""
+        if not QUEUE_PATH.is_file():
+            return
+        allowed = {str(url).strip().casefold() for url in source_urls if str(url).strip()}
+        with self._lock:
+            records = self._read()
+            changed = False
+            for record in records:
+                if (
+                    str(record.get("code", "")).casefold() != str(code).casefold()
+                    or str(record.get("kind", "replacement")) != "gallery"
+                    or record.get("status") not in {"pending", "staged"}
+                ):
+                    continue
+                options = list(record.get("candidate_options", []) or [])
+                retained = [
+                    option for option in options
+                    if str(option.get("url", "") or "").strip().casefold() in allowed
+                ]
+                if len(retained) == len(options):
+                    continue
+                for option in options:
+                    if option not in retained:
+                        self._remove_staged_file(str(option.get("path", "") or ""))
+                if retained:
+                    first = retained[0]
+                    record["candidate_options"] = retained
+                    record["candidate_path"] = first.get("path", "")
+                    record["candidate_hash"] = first.get("hash", "")
+                    record["candidate_url"] = first.get("url", "")
+                    record["selected_action"] = ""
+                    record["selected_path"] = ""
+                    record["selected_url"] = ""
+                    record["excluded_options"] = []
+                else:
+                    record["status"] = "resolved"
+                    record["resolution"] = "absent_from_verified_source"
+                record["updated_at"] = self._now()
+                changed = True
+            if changed:
+                self._write(records)
 
     def available(self) -> list[dict]:
         """Incluye revisiones que están listas aunque el lote siga ejecutándose."""
@@ -1345,34 +1448,10 @@ class ImageReviewService:
         normalized = str(action or "").strip().casefold()
         if normalized not in {"accept_gallery", "dismiss_gallery"}:
             raise ValueError("Acción de galería no válida.")
-
-        product = self.repository.get_by_code(str(record.get("code", "")))
-        if product is None:
-            raise ValueError(
-                "No existe el producto "
-                f"{record.get('code', '')} en la base de datos."
-            )
-
-        options = list(record.get("candidate_options", []) or [])
-        if normalized == "dismiss_gallery":
-            dismissed_urls = {
-                str(option.get("url", "") or "").strip().casefold()
-                for option in options
-            }
-            product.gallery_images = [
-                image
-                for image in list(getattr(product, "gallery_images", []) or [])
-                if str(image.get("url", "") or "").strip().casefold()
-                not in dismissed_urls
-            ]
-            product.gallery_images = self._normalize_identifiable_gallery(product)
-            self.repository.update(product)
-
-        return {
-            "code": product.code,
-            "action": normalized,
-            "changed": normalized == "dismiss_gallery",
-        }
+        result, _file_state, product = self._prepare_gallery_record(record)
+        self.repository.update(product)
+        self._cleanup_selected_records([record])
+        return result
 
     def apply_approved(self, batch_id: str | None = None) -> list[dict]:
         """Aplica decisiones tomadas durante el scraping después de confirmar el catálogo."""
@@ -1556,6 +1635,15 @@ class ImageReviewService:
             for value in list(record.get("excluded_options", []) or [])
             if str(value).strip()
         }
+        action = str(record.get("selected_action", "") or "").strip().casefold()
+        if action == "dismiss_gallery":
+            # Legacy records refer to images that were already published.
+            # New candidates live in review staging and have no DB entry yet.
+            for option in list(record.get("candidate_options", []) or []):
+                path = str(option.get("path", "") or "").strip()
+                if path and self._resolve_staged_path(path) is None:
+                    excluded.add(path.casefold())
+                    excluded.add(str(option.get("url", "") or "").strip().casefold())
         product.gallery_images = [
             image
             for image in list(getattr(product, "gallery_images", []) or [])
@@ -1567,9 +1655,6 @@ class ImageReviewService:
             )
         ]
 
-        action = str(
-            record.get("selected_action", "") or ""
-        ).strip().casefold()
         if action in {"candidate", "manual"}:
             applied = self._apply_selected_image(
                 record,
@@ -1604,6 +1689,12 @@ class ImageReviewService:
             }
 
         created_gallery_paths: list[Path] = []
+        if action == "accept_gallery":
+            added = self._append_reviewed_gallery_options(
+                record, product, excluded, created_gallery_paths,
+            )
+            result["changed"] = bool(added or excluded)
+            result["added"] = added
         product.gallery_images = self._normalize_identifiable_gallery(
             product,
             created_gallery_paths,
@@ -1613,6 +1704,70 @@ class ImageReviewService:
             image["position"] = position
 
         return result, file_state, product
+
+    def _append_reviewed_gallery_options(
+        self,
+        record: dict,
+        product: Product,
+        excluded: set[str],
+        created_paths: list[Path],
+    ) -> int:
+        existing_urls = {
+            str(image.get("url", "") or "").strip().casefold()
+            for image in list(getattr(product, "gallery_images", []) or [])
+        }
+        existing_hashes = {
+            str(image.get("image_hash", "") or "").strip()
+            for image in list(getattr(product, "gallery_images", []) or [])
+        }
+        added = 0
+        for option in list(record.get("candidate_options", []) or []):
+            url = str(option.get("url", "") or "").strip()
+            raw_path = str(option.get("path", "") or "").strip()
+            if (
+                not url or not raw_path
+                or url.casefold() in excluded
+                or raw_path.casefold() in excluded
+                or url.casefold() in existing_urls
+                or bool(option.get("generic", False))
+            ):
+                continue
+            source = self._resolve_staged_path(raw_path)
+            if source is None:
+                # Older review records already point at accepted gallery files.
+                continue
+            if not source.is_file() or is_blank_image_file(source):
+                raise ValueError("La imagen candidata ya no está disponible o está en blanco.")
+            verified = identify_image_file(source)
+            expected_hash = str(option.get("hash", "") or "").strip()
+            if expected_hash and verified["image_hash"] != expected_hash:
+                raise ValueError("La imagen candidata cambió antes de aprobarse.")
+            if verified["image_hash"] in existing_hashes:
+                continue
+            stored_path, stored_hash = self._store_identifiable_image(
+                product.code,
+                source,
+                len(product.gallery_images) + 1,
+                created_paths,
+            )
+            if not stored_path or not stored_hash:
+                raise ValueError("No se pudo guardar la imagen aprobada.")
+            item = {
+                "url": url,
+                "image_path": stored_path,
+                "image_hash": stored_hash,
+                "position": len(product.gallery_images) + 1,
+                "source": "reviewed-gallery",
+            }
+            product.gallery_images.append(item)
+            if not str(getattr(product, "image_path", "") or "").strip():
+                product.image_url = url
+                product.image_path = stored_path
+                product.image_hash = stored_hash
+            existing_urls.add(url.casefold())
+            existing_hashes.add(stored_hash)
+            added += 1
+        return added
 
     def _prepare_selected_record(
         self,
@@ -1652,8 +1807,9 @@ class ImageReviewService:
     def _cleanup_selected_records(self, records: list[dict]) -> None:
         for record in records:
             if str(record.get("kind", "replacement")) == "gallery":
-                # Excluded gallery paths are cleaned by the centralized
-                # post-commit sweep after all catalog references are re-read.
+                # Newly approved/dismissed gallery candidates live in review
+                # staging; canonical files are protected by the DB allowlist.
+                self._remove_all_staged_candidates(record)
                 continue
 
             self._remove_all_staged_candidates(record)
@@ -2485,6 +2641,7 @@ class ImageReviewService:
         allowed_roots = (
             resolve_data_path(IMAGE_GALLERY_DIR).resolve(),
             resolve_data_path(IMAGE_PRODUCTS_DIR).resolve(),
+            STAGING_DIR.resolve(),
         )
         for root in allowed_roots:
             try:

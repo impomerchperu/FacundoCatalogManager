@@ -68,6 +68,7 @@ class ProductCollectionScraper:
         self.category_page_workers = max(1, int(category_page_workers))
         self._detail_cache: dict[str, Future[Any]] = {}
         self._detail_cache_lock = Lock()
+        self._detail_parse_lock = Lock()
         self._detail_requests = 0
         self._detail_cache_hits = 0
         self._detail_skipped = 0
@@ -699,6 +700,17 @@ class ProductCollectionScraper:
         detail_candidates = list(
             getattr(detailed_product, "image_candidates", []) or []
         )
+        source_gallery_urls = [
+            str(candidate.get("url", "") or "").strip()
+            for candidate in detail_candidates
+            if isinstance(candidate, dict)
+            and bool(candidate.get("gallery_container"))
+            and str(candidate.get("url", "") or "").strip()
+        ]
+        product.source_gallery_urls = source_gallery_urls
+        product.source_gallery_verified = bool(
+            detail_identity_matches and source_gallery_urls
+        )
         # The detail page, not a category-card thumbnail/srcset, is authoritative
         # for a product gallery. Keep only images actually inside the gallery
         # container so related-product cards elsewhere on the page cannot leak in.
@@ -867,17 +879,20 @@ class ProductCollectionScraper:
         html = self.category_scraper.get_html(detail_url)
         if not html:
             return None
-        parser = getattr(self.category_scraper, "_parse", None)
-        soup = (
-            parser(html)
-            if callable(parser)
-            else BeautifulSoup(html, "html.parser")
-        )
-        return self.detail_extractor.extract(
-            soup,
-            url=detail_url,
-            category=category_name,
-        )
+        # Keep HTTP requests concurrent; parsing large cached pages in many
+        # Python threads adds contention without increasing throughput.
+        with self._detail_parse_lock:
+            parser = getattr(self.category_scraper, "_parse", None)
+            soup = (
+                parser(html)
+                if callable(parser)
+                else BeautifulSoup(html, "html.parser")
+            )
+            return self.detail_extractor.extract(
+                soup,
+                url=detail_url,
+                category=category_name,
+            )
 
     @staticmethod
     def _stock_values(card: Any) -> list[int]:

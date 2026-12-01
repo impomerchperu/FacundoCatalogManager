@@ -3,6 +3,10 @@ from bs4 import BeautifulSoup
 from scrapers.extractors.category_extractor import CategoryExtractor
 
 
+def _listing_html(content: str) -> str:
+    return f"<section><h2>Nuestras Categorías</h2>{content}</section>"
+
+
 def test_category_extractor_reads_expected_count_from_deeply_nested_block():
     html = """
     <section class="category-card">
@@ -20,7 +24,7 @@ def test_category_extractor_reads_expected_count_from_deeply_nested_block():
     </section>
     """
 
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(_listing_html(html), "html.parser")
     categories = CategoryExtractor().extract(soup)
 
     assert categories[0].name == "Papelería Grafipapel"
@@ -37,7 +41,7 @@ def test_category_extractor_matches_mojibake_category_heading_for_expected_count
         </div>
     </section>
     """
-    categories = CategoryExtractor().extract(BeautifulSoup(html, "html.parser"))
+    categories = CategoryExtractor().extract(BeautifulSoup(_listing_html(html), "html.parser"))
     assert categories[0].name == "Articulos De Antiestres"
     assert categories[0].expected_count == 50
 
@@ -52,7 +56,7 @@ def test_category_extractor_matches_accented_and_mojibake_category_variants():
         </div>
     </section>
     """
-    categories = CategoryExtractor().extract(BeautifulSoup(html, "html.parser"))
+    categories = CategoryExtractor().extract(BeautifulSoup(_listing_html(html), "html.parser"))
     assert categories[0].name == "ArtÃculos AntiestrÃ©s"
     assert categories[0].expected_count == 50
 
@@ -74,7 +78,7 @@ def test_category_extractor_merges_same_category_url_and_keeps_highest_count():
     </div>
     """
 
-    categories = CategoryExtractor().extract(BeautifulSoup(html, "html.parser"))
+    categories = CategoryExtractor().extract(BeautifulSoup(_listing_html(html), "html.parser"))
 
     antiestres = [
         category

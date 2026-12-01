@@ -176,3 +176,49 @@ def test_scraping_session_flushes_source_cache_after_catalog_commit():
     assert result.success() is True
     assert db.operations == ["begin", "commit"]
     assert flush_observations == [False]
+
+
+def test_fresh_detail_failure_rolls_back_catalog_instead_of_reporting_success():
+    db = FakeDB()
+    history_repository = FakeHistoryRepository(db)
+    catalog_repository = FakeCatalogRepository()
+    browser = SimpleNamespace(
+        get_source_page_cache_metrics=lambda: {
+            "request_errors": 1,
+            "empty_response_fallbacks": 0,
+            "stale_fallbacks": 0,
+        },
+        flush_source_page_cache=lambda: 0,
+    )
+    sync_result = SimpleNamespace(
+        processed=1, created=1, updated=0, unchanged=0, deleted=0,
+        generated=0, missing_code=0, changes=[], errors=[],
+        coverage_complete=True, categories_processed=1,
+        expected_category_occurrences=1, products_expected=1,
+        products_found=1, products_unique=1,
+        products_multiple_categories=0, duplicate_occurrences=0,
+        category_summary=[], multiple_category_products=[],
+    )
+
+    class Runner:
+        scraping_service = SimpleNamespace(
+            _browser=lambda: browser,
+            last_sync_result=sync_result,
+            catalog_sync_service=None,
+            normalized_repository=None,
+            image_sync_adapter=None,
+        )
+
+        def run(self, categories, progress_callback=None):
+            return [Product()]
+
+    result = ScrapingSession(
+        Runner(), history_repository=history_repository,
+        catalog_repository=catalog_repository,
+    ).execute(categories=[])
+
+    assert result.status() == "ERROR"
+    assert result.coverage_complete is False
+    assert "Actualización de fichas incompleta" in result.errors[0]
+    assert catalog_repository.saved == []
+    assert db.operations == ["begin", "rollback", "begin", "commit"]

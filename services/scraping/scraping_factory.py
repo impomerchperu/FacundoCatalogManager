@@ -142,12 +142,12 @@ class ScrapingFactory:
             page_repository = PersistentSourcePageRepository(database_path)
             page_cache = PersistentSourcePageCache(
                 page_repository,
-                ttl_seconds=config.source_page_cache_ttl_seconds,
+                ttl_seconds=0,
                 defer_writes=True,
             )
             browser.configure_source_page_cache(
                 page_cache,
-                force_revalidate=config.refresh_source_pages,
+                force_revalidate=True,
             )
         if image_sync_adapter is not None:
             gallery_sync = ProductGallerySyncService(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from copy import copy
+from functools import lru_cache
 from html import escape
 from itertools import pairwise
 
@@ -233,8 +234,19 @@ def extract_detail_text_from_element(
     ensure_field_label_spacing: bool = True,
 ) -> str:
     """Keep source emphasis and visible inline whitespace when parsing Detail."""
+    return _extract_detail_text_from_markup(
+        str(element), ensure_field_label_spacing,
+    )
+
+
+@lru_cache(maxsize=4096)
+def _extract_detail_text_from_markup(
+    markup_source: str,
+    ensure_field_label_spacing: bool,
+) -> str:
+    """Reuse a parsed result only for byte-identical source markup and policy."""
     boundary = "__FACUNDO_DETAIL_BOUNDARY__"
-    source = BeautifulSoup(str(element), "lxml")
+    source = BeautifulSoup(markup_source, "lxml")
     bold_tags = source.find_all(["strong", "b"])
 
     if bold_tags:

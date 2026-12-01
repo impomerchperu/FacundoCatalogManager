@@ -425,8 +425,8 @@ class ImageReviewDialog(QDialog):
         apply_button.setObjectName("apply_review_button")
         apply_button.setEnabled(True)
         apply_button.setToolTip(
-            "Conserva la imagen actual y aplica esta revisión."
-            if not self._record_has_pending_changes(record)
+            "Aprueba las imágenes revisadas para este producto."
+            if self._default_review_action(record) == "accept_gallery"
             else "Aplica solamente esta revisión.",
         )
         apply_button.clicked.connect(
@@ -535,6 +535,20 @@ class ImageReviewDialog(QDialog):
         )
 
     @staticmethod
+    def _default_review_action(record: dict) -> str:
+        if (
+            str(record.get("kind", "replacement")).strip().casefold()
+            == "gallery"
+            and not str(record.get("current_path", "") or "").strip()
+            and any(
+                not bool(option.get("generic", False))
+                for option in list(record.get("candidate_options", []) or [])
+            )
+        ):
+            return "accept_gallery"
+        return "keep"
+
+    @staticmethod
     def _selected_preview_path(record: dict) -> Path:
         selected_action = str(
             record.get("selected_action", "") or ""
@@ -623,7 +637,9 @@ class ImageReviewDialog(QDialog):
         )
         try:
             if record is not None and not self._record_has_pending_changes(record):
-                self.service.apply_selection(review_id, "keep")
+                self.service.apply_selection(
+                    review_id, self._default_review_action(record),
+                )
             results = self.service.finalize_selected([review_id])
         except Exception as error:  # noqa: BLE001
             QMessageBox.critical(
@@ -654,7 +670,9 @@ class ImageReviewDialog(QDialog):
             for record in self.records:
                 review_id = str(record.get("id", "")).strip()
                 if review_id and not self._record_has_pending_changes(record):
-                    self.service.apply_selection(review_id, "keep")
+                    self.service.apply_selection(
+                        review_id, self._default_review_action(record),
+                    )
             results = self.service.finalize_selected(review_ids)
         except Exception as error:  # noqa: BLE001
             QMessageBox.critical(

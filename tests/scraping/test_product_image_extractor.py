@@ -64,6 +64,43 @@ def test_product_image_extractor_detects_generic_assets():
     )
 
 
+def test_product_image_extractor_keeps_product_photos_that_mention_a_logo():
+    url = "https://site.test/uploads/catalogo/FB-9999-logo-personalizable.webp"
+    html = f"""
+    <div class="woocommerce-product-gallery">
+        <img src="{url}" alt="Botella con logo personalizable">
+    </div>
+    """
+
+    candidates = ProductImageExtractor.extract_candidates(
+        BeautifulSoup(html, "html.parser"),
+        code="FB-9999",
+    )
+
+    assert candidates[0]["generic"] is False
+    assert ProductImageExtractor.is_generic_asset(url) is False
+    assert ProductImageExtractor.extract(
+        BeautifulSoup(html, "html.parser"),
+        code="FB-9999",
+    ) == url
+
+
+def test_product_image_extractor_recognizes_site_logo_by_alt_text():
+    html = """
+    <div class="woocommerce-product-gallery">
+        <img src="https://site.test/uploads/header.webp"
+             alt="Logo de Importaciones Facundo">
+    </div>
+    """
+
+    candidates = ProductImageExtractor.extract_candidates(
+        BeautifulSoup(html, "html.parser"),
+        code="FB-9999",
+    )
+
+    assert candidates[0]["generic"] is True
+
+
 def test_product_image_extractor_keeps_valid_image_ahead_of_generic_image():
     html = """
     <article>

@@ -31,3 +31,5 @@ def test_high_level_config_uses_canonical_transport_defaults():
     assert config.jsf_http_concurrency == 8
     assert config.image_workers == SCRAPING_IMAGE_WORKERS == 16
     assert config.gallery_workers == 12
+    assert not hasattr(config, "source_page_cache_ttl_seconds")
+    assert not hasattr(config, "refresh_source_pages")

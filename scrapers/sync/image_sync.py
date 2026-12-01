@@ -8,8 +8,10 @@ from urllib.parse import urlsplit
 
 import requests
 
+from config.runtime_paths import resolve_data_path
 from scrapers.extractors.product_image_extractor import ProductImageExtractor
 from scrapers.images.image_repository import ImageRepository
+from scrapers.images.image_validation import is_blank_image_file
 from scrapers.images.safe_image_manager import SafeImageManager
 
 
@@ -113,6 +115,11 @@ class ImageSync:
 
         candidates = self._normalized_image_candidates(product, image_url)
 
+        if not existing and review_enabled and callable(
+            getattr(self.review_service, "stage_candidates", None)
+        ):
+            return self._stage_new_image(product, image_url, candidates)
+
         if existing and not review_enabled:
             current_url = str(self._get(current_product, "image_url") or "").strip()
             current_hash = str(self._get(current_product, "image_hash") or "").strip()
@@ -139,13 +146,6 @@ class ImageSync:
                 return product
 
         if existing and review_enabled:
-            if self._has_authoritative_candidate(candidates, image_url):
-                image_data = self._process_image(
-                    product.code, image_url, force=True
-                )
-                if image_data.get("image_path") and image_data.get("image_hash"):
-                    return self._apply_image_data(product, image_url, image_data)
-
             current_url = str(self._get(current_product, "image_url") or "").strip()
             current_is_generic = (
                 ProductImageExtractor.is_generic_asset(current_url)
@@ -170,20 +170,59 @@ class ImageSync:
                 revalidate = getattr(self.image_downloader, "revalidate_primary", None)
                 if callable(revalidate):
                     try:
+                        options: dict[str, Any] = {
+                            "current_path": str(existing.get("image_path", "") or ""),
+                            "current_hash": str(self._get(current_product, "image_hash") or ""),
+                            "etag": str(self._get(current_product, "image_etag") or ""),
+                            "last_modified": str(
+                                self._get(current_product, "image_last_modified") or ""
+                            ),
+                        }
+                        staging_dir = getattr(self.review_service, "staging_dir", None)
+                        if staging_dir is not None:
+                            options["staging_dir"] = staging_dir
                         result = self._as_image_record(revalidate(
                             str(product.code),
                             image_url,
-                            current_path=str(existing.get("image_path", "") or ""),
-                            current_hash=str(self._get(current_product, "image_hash") or ""),
-                            etag=str(self._get(current_product, "image_etag") or ""),
-                            last_modified=str(
-                                self._get(current_product, "image_last_modified") or ""
-                            ),
+                            **options,
                         ))
                     except (OSError, ValueError, RuntimeError, requests.exceptions.RequestException):
                         return self._preserve_current_image(
                             product, current_product, existing, current_url
                         )
+                    if result and result.get("status") == "staged":
+                        candidate_path = str(result.get("image_path", "") or "")
+                        candidate_hash = str(result.get("image_hash", "") or "")
+                        candidate = {
+                            "path": candidate_path,
+                            "hash": candidate_hash,
+                            "url": image_url,
+                            "generic": is_blank_image_file(
+                                resolve_data_path(candidate_path)
+                            ),
+                            "source": "same-url-revalidation",
+                        }
+                        review_service = self.review_service
+                        assert review_service is not None
+                        review_service.register_candidate(
+                            code=str(product.code),
+                            product_name=str(getattr(product, "name", "") or ""),
+                            current_path=str(existing.get("image_path", "") or ""),
+                            current_hash=str(self._get(current_product, "image_hash") or ""),
+                            current_url=current_url,
+                            candidate_path=candidate_path,
+                            candidate_hash=candidate_hash,
+                            candidate_url=image_url,
+                            candidate_options=[candidate],
+                        )
+                        product.pending_primary_image_url = image_url
+                        preserved = self._preserve_current_image(
+                            product, current_product, existing, current_url
+                        )
+                        product.image_checked_at = str(
+                            result.get("image_checked_at", "") or ""
+                        )
+                        return preserved
                     if result and result.get("image_path") and result.get("image_hash"):
                         return self._apply_image_data(product, image_url, result)
                     return self._preserve_current_image(
@@ -239,6 +278,33 @@ class ImageSync:
                 str(self._get(current_product, "image_url") or ""),
             )
 
+        product.image_path = ""
+        product.image_hash = ""
+        return product
+
+    def _stage_new_image(self, product, image_url, candidates):
+        """Keep a new product image pending until it is explicitly reviewed."""
+        staged = self.review_service.stage_candidates(
+            self.image_downloader,
+            str(product.code),
+            candidates,
+            max_candidates=6,
+        )
+        if staged:
+            first = staged[0]
+            self.review_service.register_candidate(
+                code=str(product.code),
+                product_name=str(getattr(product, "name", "") or ""),
+                current_path="",
+                current_hash="",
+                current_url="",
+                candidate_path=str(first.get("path", "") or ""),
+                candidate_hash=str(first.get("hash", "") or ""),
+                candidate_url=str(first.get("url", "") or ""),
+                candidate_options=staged,
+            )
+            product.pending_primary_image_url = image_url
+        product.image_url = ""
         product.image_path = ""
         product.image_hash = ""
         return product
@@ -446,6 +512,7 @@ class ImageSync:
                 candidate_options=observed_options,
                 allow_manual_only=False,
             )
+            product.pending_primary_image_url = image_url
             if review is None:
                 self._discard_staged_options(observed_options)
 
@@ -518,21 +585,6 @@ class ImageSync:
             return effective_port(first) == effective_port(second)
         except ValueError:
             return str(left or "").strip() == str(right or "").strip()
-
-    @staticmethod
-    def _has_authoritative_candidate(candidates, image_url: str) -> bool:
-        normalized_url = str(image_url or "").strip()
-        if not normalized_url:
-            return False
-        return any(
-            bool(candidate.get("authoritative"))
-            and not bool(candidate.get("generic"))
-            and ImageSync._urls_equivalent(
-                str(candidate.get("url", "") or "").strip(),
-                normalized_url,
-            )
-            for candidate in candidates
-        )
 
     def _discard_staged_options(self, options) -> None:
         for option in list(options or []):

@@ -1,3 +1,5 @@
+import sqlite3
+
 from services.scraping.scraping_config import ScrapingConfig
 
 
@@ -42,6 +44,38 @@ def test_factory_passes_transport_config_to_browser(monkeypatch):
     }
     assert runner.config is config
     assert callable(runner.scraping_service.catalog_sync_service.image_cleanup)
+
+
+def test_factory_forces_fresh_product_pages_by_default(monkeypatch, tmp_path):
+    import services.scraping.scraping_factory as factory_module
+
+    connection = sqlite3.connect(tmp_path / "catalog.db")
+    connection.row_factory = sqlite3.Row
+    captured = {}
+
+    class FakeDB:
+        def __init__(self):
+            self.connection = connection
+
+    class FakeBrowser:
+        def __init__(self, **_kwargs):
+            pass
+
+        def configure_source_page_cache(self, cache, *, force_revalidate=False):
+            captured["cache"] = cache
+            captured["force_revalidate"] = force_revalidate
+
+    monkeypatch.setattr(factory_module, "DBManager", FakeDB)
+    monkeypatch.setattr(factory_module, "Browser", FakeBrowser)
+    try:
+        factory_module.ScrapingFactory.create_runner(
+            ScrapingConfig(download_images=False)
+        )
+        assert captured["cache"].defer_writes is True
+        assert captured["cache"].ttl_seconds == 0
+        assert captured["force_revalidate"] is True
+    finally:
+        connection.close()
 
 
 def test_factory_passes_configured_image_folder_to_downloader(monkeypatch):

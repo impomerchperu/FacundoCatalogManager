@@ -41,6 +41,8 @@ class ScrapedProductMapper:
                 for image in list(getattr(scraped_product, "gallery_images", []) or [])
                 if isinstance(image, dict)
             ],
+            source_gallery_urls=list(scraped_product.source_gallery_urls),
+            source_gallery_verified=scraped_product.source_gallery_verified,
             content_hash=self.hash_service.generate(scraped_product),
         )
 

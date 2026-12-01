@@ -199,6 +199,10 @@ class Browser:
                 url,
                 lambda conditional_headers: self._get_response(url, conditional_headers),
                 force=force,
+                reuse_pending=(
+                    self._force_source_page_revalidation
+                    and not bool(force_revalidate)
+                ),
                 # A forced validation is evidence-driven: if the site cannot be
                 # reached, do not silently treat old HTML as a live confirmation.
                 allow_stale_fallback=not force,

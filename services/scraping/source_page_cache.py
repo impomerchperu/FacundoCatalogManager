@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import zlib
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -250,9 +251,12 @@ class PersistentSourcePageCache:
         self.defer_writes = bool(defer_writes)
         self._pending_lock = Lock()
         self._pending_entries: dict[str, CachedSourcePage] = {}
+        self._fetch_locks_lock = Lock()
+        self._fetch_locks: dict[str, Lock] = {}
         self._metrics_lock = Lock()
         self._metrics: dict[str, int] = {
             "fresh_hits": 0,
+            "run_hits": 0,
             "network_validations": 0,
             "not_modified_304": 0,
             "updated_200": 0,
@@ -272,6 +276,10 @@ class PersistentSourcePageCache:
     def _queue_entry(self, entry: CachedSourcePage) -> None:
         with self._pending_lock:
             self._pending_entries[entry.normalized_url] = entry
+
+    def _fetch_lock(self, normalized_url: str) -> Lock:
+        with self._fetch_locks_lock:
+            return self._fetch_locks.setdefault(normalized_url, Lock())
 
     def flush_pending(self) -> int:
         """Write deferred cache entries after the catalog transaction finishes."""
@@ -355,29 +363,39 @@ class PersistentSourcePageCache:
         *,
         force: bool = False,
         allow_stale_fallback: bool = True,
+        reuse_pending: bool = False,
     ) -> str:
         normalized_url = normalize_source_url(url)
-        entry = self._get_entry(normalized_url)
-        cached_html = self._fresh_cached_html(entry, force)
-        if cached_html is not None:
-            return cached_html
-        request_headers = self._conditional_headers(entry, normalized_url)
-        self._increment("network_validations")
-        try:
-            response = fetcher(request_headers)
-        except requests.exceptions.RequestException:
-            self._increment("request_errors")
-            if entry is not None and allow_stale_fallback:
-                self._increment("stale_fallbacks")
-                return entry.html
-            raise
-        return self._process_response(
-            url,
-            normalized_url,
-            entry,
-            response,
-            allow_stale_fallback=allow_stale_fallback,
-        )
+        reuse_current_run = bool(reuse_pending and self.defer_writes)
+        lock = self._fetch_lock(normalized_url) if reuse_current_run else nullcontext()
+        with lock:
+            if reuse_current_run:
+                with self._pending_lock:
+                    pending = self._pending_entries.get(normalized_url)
+                if pending is not None:
+                    self._increment("run_hits")
+                    return pending.html
+            entry = self._get_entry(normalized_url)
+            cached_html = self._fresh_cached_html(entry, force)
+            if cached_html is not None:
+                return cached_html
+            request_headers = self._conditional_headers(entry, normalized_url)
+            self._increment("network_validations")
+            try:
+                response = fetcher(request_headers)
+            except requests.exceptions.RequestException:
+                self._increment("request_errors")
+                if entry is not None and allow_stale_fallback:
+                    self._increment("stale_fallbacks")
+                    return entry.html
+                raise
+            return self._process_response(
+                url,
+                normalized_url,
+                entry,
+                response,
+                allow_stale_fallback=allow_stale_fallback,
+            )
 
     def _process_response(
         self,

@@ -202,6 +202,31 @@ def test_image_review_dialog_current_apply_is_always_enabled_and_keeps_image():
     dialog.close()
 
 
+def test_image_review_dialog_apply_accepts_new_product_gallery():
+    _qapp()
+    service = FakeReviewService()
+    service.records[0].update({
+        "kind": "gallery",
+        "current_path": "",
+        "current_hash": "",
+        "current_url": "",
+        "candidate_options": [{
+            "path": "image_review_staging/primary.webp",
+            "url": "https://site.test/uploads/primary.webp",
+            "generic": False,
+        }],
+    })
+    dialog = ImageReviewDialog(service=service)
+
+    dialog.apply_button.click()
+
+    assert service.selection_calls == [
+        ("review-1", "accept_gallery", None),
+    ]
+    assert service.finalize_calls == [["review-1"]]
+    dialog.close()
+
+
 def test_image_review_dialog_apply_commits_selected_records_only():
     _qapp()
     service = FakeReviewService()

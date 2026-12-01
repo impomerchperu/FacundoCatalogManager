@@ -415,6 +415,30 @@ class CatalogSyncService:
 
     @classmethod
     def _preserve_existing_image_state(cls, existing, product) -> None:  # noqa: PLR0912
+        if bool(getattr(product, "source_gallery_verified", False)):
+            # Source provenance can retire stale review options, but accepted
+            # DB images remain until a reviewer approves their replacement.
+            same_primary = all(
+                str(getattr(product, field, "") or "")
+                == str(cls._value(existing, field) or "")
+                for field in ("image_url", "image_path", "image_hash")
+            )
+            checked_at = str(getattr(product, "image_checked_at", "") or "")
+            for field in (
+                "image_url", "image_path", "image_hash",
+            ):
+                setattr(product, field, cls._value(existing, field) or "")
+            if not (same_primary and checked_at):
+                for field in (
+                    "image_etag", "image_last_modified", "image_checked_at",
+                ):
+                    setattr(product, field, cls._value(existing, field) or "")
+            product.gallery_images = [
+                dict(image)
+                for image in list(cls._value(existing, "gallery_images") or [])
+                if isinstance(image, dict)
+            ]
+            return
         incoming_path = str(getattr(product, "image_path", "") or "").strip()
         incoming_hash = str(getattr(product, "image_hash", "") or "").strip()
         current_path = str(cls._value(existing, "image_path") or "").strip()
@@ -797,7 +821,25 @@ class CatalogSyncService:
             existing.color_stock = color_stock
             cls._merge_gallery_images(existing, product)
             cls._merge_missing_scalar_fields(existing, product)
+            cls._merge_verified_gallery_source(existing, product)
         return list(consolidated.values())
+
+    @staticmethod
+    def _merge_verified_gallery_source(existing, product) -> None:
+        verified = [
+            item for item in (existing, product)
+            if bool(getattr(item, "source_gallery_verified", False))
+        ]
+        if not verified:
+            return
+        urls = list(dict.fromkeys(
+            str(url or "").strip()
+            for item in verified
+            for url in list(getattr(item, "source_gallery_urls", []) or [])
+            if str(url or "").strip()
+        ))
+        existing.source_gallery_urls = urls
+        existing.source_gallery_verified = bool(urls)
 
     @staticmethod
     def _merge_gallery_images(existing, product) -> None:

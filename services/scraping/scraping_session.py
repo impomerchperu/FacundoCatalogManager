@@ -98,6 +98,7 @@ class ScrapingSession:
             products = operation()
             self.result.products = products or []
             self._extract_sync_result()
+            self._validate_source_page_refresh()
             if not self.result.counts_are_consistent:
                 self.result.errors.append(
                     "Inconsistencia en el resumen de sincronización: "
@@ -146,6 +147,30 @@ class ScrapingSession:
             finally:
                 clear_image_verification_cache()
         return self.result
+
+    def _validate_source_page_refresh(self) -> None:
+        """Do not commit a run that could not verify every requested detail page."""
+        sync_service = getattr(self.runner, "scraping_service", None)
+        browser_getter = getattr(sync_service, "_browser", None)
+        browser = browser_getter() if callable(browser_getter) else None
+        metrics_getter = getattr(browser, "get_source_page_cache_metrics", None)
+        if not callable(metrics_getter):
+            return
+        metrics = metrics_getter() or {}
+        if not isinstance(metrics, dict):
+            return
+        request_errors = int(metrics.get("request_errors", 0) or 0)
+        empty_responses = int(metrics.get("empty_response_fallbacks", 0) or 0)
+        stale_fallbacks = int(metrics.get("stale_fallbacks", 0) or 0)
+        if request_errors or empty_responses or stale_fallbacks:
+            self.result.coverage_complete = False
+            self.result.errors.append(
+                "Actualización de fichas incompleta: no se aplicaron cambios "
+                "porque hubo consultas fallidas, respuestas vacías o datos "
+                "de caché sin verificar ("
+                f"errores={request_errors}, vacías={empty_responses}, "
+                f"caché_antigua={stale_fallbacks})."
+            )
 
     def _flush_source_page_cache(self) -> None:
         """Flush pending HTML writes only after catalog commit/rollback."""

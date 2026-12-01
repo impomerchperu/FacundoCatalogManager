@@ -288,6 +288,15 @@ class ScrapingRunner:
 
         started = time.perf_counter()
         discovered_categories = list(self.category_service.scrape_all() or [])
+        if not discovered_categories:
+            _log_timing(
+                "SCRAPING TIMING | stage=category_discovery_error | "
+                "reason=public_category_listing_missing"
+            )
+            raise RuntimeError(
+                "No se encontró el listado público de categorías; "
+                "se canceló la descarga para conservar el catálogo."
+            )
         categories = discovered_categories
         category_filter = getattr(
             self.config,

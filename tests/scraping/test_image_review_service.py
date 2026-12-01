@@ -61,6 +61,49 @@ def _patch_paths(monkeypatch, tmp_path):
     return staging_dir, products_dir
 
 
+def test_blank_candidate_is_archived_without_automatic_approval(monkeypatch, tmp_path):
+    import json
+
+    _patch_paths(monkeypatch, tmp_path)
+
+    class BlankDownloader:
+        def download_staged(self, code, url, staging_dir):
+            del code, url
+            target = Path(staging_dir) / "blank.webp"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(image_bytes("WEBP", (255, 255, 255)))
+            return str(target.relative_to(tmp_path)).replace("\\", "/")
+
+    service = ImageReviewService(FakeRepository(None))
+    staged = service.stage_candidates(
+        BlankDownloader(),
+        "FB-4300",
+        [{"url": "https://site.test/uploads/FB-4300.webp", "generic": False}],
+    )
+    assert len(staged) == 1
+    assert staged[0]["generic"] is True
+
+    option = staged[0]
+    result = service.register_candidate(
+        code="FB-4300",
+        product_name="Producto",
+        current_path="",
+        current_hash="",
+        current_url="",
+        candidate_path=option["path"],
+        candidate_hash=option["hash"],
+        candidate_url=option["url"],
+        candidate_options=staged,
+    )
+    assert result is None
+    assert service.pending() == []
+    observations = json.loads(
+        service._observation_ledger_path().read_text(encoding="utf-8")
+    )
+    assert observations[0]["generic"] is True
+    assert observations[0]["review_state"] == "observed_not_queued"
+
+
 def test_image_review_batch_is_hidden_until_finalize(monkeypatch, tmp_path):
     staging_dir, _products_dir = _patch_paths(monkeypatch, tmp_path)
     candidate = staging_dir / "FB-100-new.jpg"

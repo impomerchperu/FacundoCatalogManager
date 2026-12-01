@@ -1,14 +1,17 @@
+import pytest
+
 from models.product import Product
 
 
-def test_main_window_export_csv_uses_controller_products_and_dialog(
+@pytest.mark.parametrize("format_name", ["csv", "pdf"])
+def test_main_window_direct_export_uses_controller_products_and_dialog(
     monkeypatch,
     tmp_path,
+    format_name,
 ):
-    from exporters.csv_exporter import CSVExporter
     from gui.main_window import MainWindow
 
-    output = tmp_path / "catalogo.csv"
+    output = tmp_path / f"catalogo.{format_name}"
     product = Product(code="FB-100", name="Producto")
     calls = {}
 
@@ -19,20 +22,22 @@ def test_main_window_export_csv_uses_controller_products_and_dialog(
 
     monkeypatch.setattr(
         "gui.main_window.QFileDialog.getSaveFileName",
-        lambda *args: (str(output), "CSV (*.csv)"),
+        lambda *args: (str(output), f"{format_name.upper()} (*.{format_name})"),
     )
 
-    def export(products, filename):
-        calls["export"] = (products, filename)
+    def start_export(self, selected_format, products, filename):
+        del self
+        calls["export"] = (selected_format, products, filename)
 
-    monkeypatch.setattr(CSVExporter, "export", export)
+    monkeypatch.setattr(MainWindow, "_start_catalog_export", start_export)
 
     window = MainWindow.__new__(MainWindow)
     window.controller = Controller()
-    window.export_csv()
+    window.catalog_export_running = False
+    getattr(window, f"export_{format_name}")()
 
     assert calls["products"] == [product]
-    assert calls["export"] == ([product], str(output))
+    assert calls["export"] == (format_name, [product], str(output))
 
 
 def test_main_window_excel_dialog_inherits_active_category_and_stock_filters(
@@ -41,7 +46,6 @@ def test_main_window_excel_dialog_inherits_active_category_and_stock_filters(
 ):
     from PySide6.QtWidgets import QApplication, QLineEdit
 
-    from exporters.excel_exporter import ExcelExporter
     from gui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication([])
@@ -130,16 +134,19 @@ def test_main_window_excel_dialog_inherits_active_category_and_stock_filters(
 
     exported = {}
 
-    def export(products, filename):
+    def start_export(self, format_name, products, filename):
+        del self
+        exported["format"] = format_name
         exported["products"] = list(products)
         exported["filename"] = filename
 
-    monkeypatch.setattr(ExcelExporter, "export", export)
+    monkeypatch.setattr(MainWindow, "_start_catalog_export", start_export)
 
     window = MainWindow.__new__(MainWindow)
     window.all_products = products
     window.selected_categories = {"Antiestres", "Escritorios"}
     window.stock_only = True
+    window.catalog_export_running = False
     window.search_box = QLineEdit()
 
     MainWindow.export_catalog(window)
@@ -157,6 +164,7 @@ def test_main_window_excel_dialog_inherits_active_category_and_stock_filters(
         "A-101",
     ]
     assert exported["filename"] == str(output)
+    assert exported["format"] == "excel"
     dialog_ref["instance"] = None
     window.search_box.deleteLater()
     app.processEvents()
@@ -166,7 +174,6 @@ def test_main_window_export_selected_format_uses_selected_products(
     monkeypatch,
     tmp_path,
 ):
-    from exporters.csv_exporter import CSVExporter
     from gui.main_window import MainWindow
 
     output = tmp_path / "catalogo.csv"
@@ -181,16 +188,20 @@ def test_main_window_export_selected_format_uses_selected_products(
 
     monkeypatch.setattr("gui.main_window.QFileDialog", FakeFileDialog)
 
-    def export(selected_products, filename):
+    def start_export(self, format_name, selected_products, filename):
+        del self
+        calls["format"] = format_name
         calls["products"] = list(selected_products)
         calls["filename"] = filename
 
-    monkeypatch.setattr(CSVExporter, "export", export)
+    monkeypatch.setattr(MainWindow, "_start_catalog_export", start_export)
 
     window = MainWindow.__new__(MainWindow)
+    window.catalog_export_running = False
 
     assert window._export_selected_format("csv", products) is True
     assert calls == {
+        "format": "csv",
         "products": products,
         "filename": str(output),
     }

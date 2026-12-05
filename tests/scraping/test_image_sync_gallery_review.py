@@ -51,6 +51,66 @@ class FakeReviewService:
         self.discarded.append(path)
 
 
+def test_new_product_image_waits_for_review():
+    class EmptyImageRepository:
+        def find(self, code):
+            del code
+
+    review = FakeReviewService(FakeRepository(None))
+    product = Product(
+        code="FB-4200",
+        name="Producto nuevo",
+        image_url="https://site.test/uploads/FB-4200.webp",
+    )
+    sync = ImageSync(
+        image_repository=EmptyImageRepository(),
+        review_service=review,
+        image_downloader=FakeDownloader(),
+    )
+
+    result = sync.sync_product(product)
+
+    assert result.image_url == ""
+    assert result.image_path == ""
+    assert result.gallery_images == []
+    assert review.registered[0]["candidate_url"].endswith("FB-4200.webp")
+
+
+def test_same_url_with_new_bytes_waits_for_review():
+    current = Product(
+        code="FB-4201",
+        name="Producto",
+        image_url="https://site.test/uploads/FB-4201.webp",
+        image_path="data/images/products/FB-4201.webp",
+        image_hash="old-hash",
+    )
+
+    class ChangedDownloader:
+        def revalidate_primary(self, code, url, **kwargs):
+            del code, url, kwargs
+            return {
+                "status": "staged",
+                "image_path": "image_review_staging/changed.webp",
+                "image_hash": "new-hash",
+            }
+
+    review = FakeReviewService(FakeRepository(current))
+    sync = ImageSync(
+        image_repository=FakeImageRepository(
+            {"image_path": current.image_path, "image_hash": current.image_hash}
+        ),
+        review_service=review,
+        image_downloader=ChangedDownloader(),
+    )
+    product = Product(code=current.code, name=current.name, image_url=current.image_url)
+
+    result = sync.sync_product(product, current_product=current)
+
+    assert result.image_path == current.image_path
+    assert result.image_hash == current.image_hash
+    assert review.registered[0]["candidate_hash"] == "new-hash"
+
+
 def test_image_sync_stages_gallery_alternatives_when_current_image_is_generic():
     current = Product(
         code="FB-4010",
@@ -171,7 +231,7 @@ def test_image_sync_revalidates_same_url_and_propagates_verified_hash_and_etag()
     assert result.image_last_modified.startswith("Sun, 18 Oct 2026")
     assert result.image_checked_at == "2026-10-18T01:00:00+00:00"
 
-def test_image_sync_applies_authoritative_detail_image_over_existing_primary():
+def test_image_sync_stages_authoritative_detail_image_over_existing_primary():
     current = Product(
         code="FB-3017",
         name="Plancha Transfer",
@@ -209,9 +269,10 @@ def test_image_sync_applies_authoritative_detail_image_over_existing_primary():
 
     synced = sync.process([product])[0]
 
-    assert manager.calls == [
-        ("FB-3017", "https://site.test/uploads/correct-image.webp", True)
-    ]
-    assert synced.image_url == product.image_url
+    assert manager.calls == []
+    assert synced.image_url == current.image_url
     assert synced.image_path == "data/images/products/FB-3017.webp"
-    assert synced.image_hash == "new-hash"
+    assert synced.image_hash == "old-hash"
+    assert review.registered[0]["candidate_url"] == (
+        "https://site.test/uploads/correct-image.webp"
+    )

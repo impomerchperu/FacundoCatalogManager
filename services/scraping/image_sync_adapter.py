@@ -132,6 +132,7 @@ class ImageSyncAdapter:
             if cache_before or cache_after:
                 cache_fields = (
                     "fresh_hits",
+                    "run_hits",
                     "network_validations",
                     "not_modified_304",
                     "updated_200",
@@ -149,7 +150,7 @@ class ImageSyncAdapter:
                 }
                 _log_timing(
                     "SCRAPING TIMING | stage=gallery_source_page_cache "
-                    "| fresh_hits=%d | network_validations=%d "
+                    "| fresh_hits=%d | run_hits=%d | network_validations=%d "
                     "| not_modified_304=%d | updated_200=%d "
                     "| stale_fallbacks=%d | empty_response_fallbacks=%d "
                     "| request_errors=%d",

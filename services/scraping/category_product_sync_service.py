@@ -749,11 +749,12 @@ class CategoryProductSyncService:
         values = cast(dict[str, Any], metrics() or {})
         _log_timing(
             "SCRAPING TIMING | stage=source_page_cache_collection "
-            "| fresh_hits=%d | network_validations=%d "
+            "| fresh_hits=%d | run_hits=%d | network_validations=%d "
             "| not_modified_304=%d | updated_200=%d "
             "| stale_fallbacks=%d | empty_response_fallbacks=%d "
             "| request_errors=%d",
             int(values.get("fresh_hits", 0) or 0),
+            int(values.get("run_hits", 0) or 0),
             int(values.get("network_validations", 0) or 0),
             int(values.get("not_modified_304", 0) or 0),
             int(values.get("updated_200", 0) or 0),

@@ -69,12 +69,16 @@ class CategoryExtractor:
             None,
         )
         if heading is None:
-            return soup.select(category_selectors.CATEGORY_LINK)
+            # A product, menu or promotional page can link to category URLs.
+            # The public category-card listing is the only discovery source.
+            return []
 
         # El encabezado está dentro de un contenedor que también puede incluir
         # menús, filtros o enlaces de taxonomías auxiliares. Solo aceptamos
         # enlaces cuyo texto sea exactamente el CTA de las tarjetas públicas.
         for parent in heading.parents:
+            if parent.name in {"main", "body", "html"}:
+                break
             links = parent.select(category_selectors.CATEGORY_LINK)
             category_links = [
                 link
@@ -84,6 +88,8 @@ class CategoryExtractor:
             ]
             if category_links:
                 return category_links
+            if parent.name == "section":
+                break
 
         return []
 

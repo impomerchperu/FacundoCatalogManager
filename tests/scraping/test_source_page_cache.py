@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 import requests
 
+from scrapers.browser import Browser
 from services.scraping.source_page_cache import (
     PersistentSourcePageCache,
     PersistentSourcePageRepository,
@@ -46,6 +50,63 @@ def test_fresh_page_cache_skips_network_request(tmp_path):
     assert cache.get_html(url, fetcher) == expected_html
     assert len(calls) == 1
     assert cache.get_metrics()["fresh_hits"] == 1
+
+
+def test_forced_refresh_fetches_once_per_run_even_for_parallel_callers(tmp_path):
+    repository = PersistentSourcePageRepository(tmp_path / "catalog.db")
+    cache = PersistentSourcePageCache(repository, defer_writes=True)
+    url = "https://example.test/producto/item/"
+    repository.store(url, "<html>anterior</html>", FakeResponse("", url=url))
+    calls = []
+
+    def fetcher(headers):
+        calls.append(dict(headers))
+        time.sleep(0.03)
+        return FakeResponse("<html>actual</html>", url=url)
+
+    def get_current():
+        return cache.get_html(
+            url, fetcher, force=True, allow_stale_fallback=False,
+            reuse_pending=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(lambda _item: get_current(), range(2))) == [
+            "<html>actual</html>", "<html>actual</html>",
+        ]
+
+    assert len(calls) == 1
+    assert cache.get_metrics()["network_validations"] == 1
+    assert cache.get_metrics()["run_hits"] == 1
+    assert cache.flush_pending() == 1
+    assert get_current() == "<html>actual</html>"
+    assert len(calls) == 2  # The next run must verify the site again.
+
+
+def test_browser_default_refresh_uses_live_page_then_reuses_it_within_run(tmp_path):
+    repository = PersistentSourcePageRepository(tmp_path / "catalog.db")
+    cache = PersistentSourcePageCache(repository, defer_writes=True)
+    url = "https://example.test/producto/item/"
+    repository.store(url, "<html>anterior</html>", FakeResponse("", url=url))
+
+    class Session:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, request_url, **_kwargs):
+            assert request_url == url
+            self.calls += 1
+            return FakeResponse(f"<html>actual {self.calls}</html>", url=url)
+
+    session = Session()
+    browser = Browser(session=session)
+    browser.configure_source_page_cache(cache, force_revalidate=True)
+
+    assert browser.get(url) == "<html>actual 1</html>"
+    assert browser.get(url) == "<html>actual 1</html>"
+    assert session.calls == 1
+    assert browser.get(url, force_revalidate=True) == "<html>actual 2</html>"
+    assert session.calls == 2
 
 
 def test_304_reuses_html_and_updates_checked_time(tmp_path):

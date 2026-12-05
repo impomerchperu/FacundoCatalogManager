@@ -67,6 +67,7 @@ images/
 # El código fuente de scrapers/images sí se versiona, pero su caché no.
 scrapers/images/__pycache__/
 downloads/
+image_review_staging/
 scraper_output/
 output/
 

@@ -7,9 +7,22 @@ from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps, ImageStat
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+def is_blank_image_file(path: str | Path) -> bool:
+    """Recognize only nearly all-white or fully transparent raster placeholders."""
+    try:
+        with Image.open(path) as source:
+            rgba = ImageOps.exif_transpose(source).convert("RGBA")
+            background = Image.new("RGBA", rgba.size, "white")
+            background.alpha_composite(rgba)
+            extrema = ImageStat.Stat(background.convert("RGB")).extrema
+        return all(low >= 250 for low, _high in extrema)
+    except (OSError, ValueError):
+        return False
 
 _FORMAT_EXTENSIONS = {
     "JPEG": ".jpg",

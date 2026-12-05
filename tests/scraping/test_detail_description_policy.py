@@ -1,5 +1,8 @@
+from bs4 import BeautifulSoup
+
 from models.scraping.detail_description_policy import (
     clean_extracted_detail_text,
+    extract_detail_text_from_element,
     has_multiple_technical_detail_fields,
     has_technical_detail,
     is_complete_detail,
@@ -10,6 +13,21 @@ from models.scraping.detail_description_policy import (
     remove_incomplete_trailing_dimension_field,
     strip_leading_color_field,
 )
+
+
+def test_detail_text_reuse_distinguishes_markup_and_spacing_policy():
+    element = BeautifulSoup(
+        "<p><strong>Material:</strong>Acero</p>", "lxml",
+    ).p
+
+    assert extract_detail_text_from_element(element) == "Material: Acero"
+    assert extract_detail_text_from_element(element) == "Material: Acero"
+    assert extract_detail_text_from_element(
+        element, ensure_field_label_spacing=False,
+    ) == "Material:Acero"
+
+    element.strong.string = "Medida:"
+    assert extract_detail_text_from_element(element) == "Medida: Acero"
 
 
 def test_detail_policy_recognizes_structural_groups_without_label_vocabulary():

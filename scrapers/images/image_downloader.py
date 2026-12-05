@@ -338,7 +338,7 @@ class ImageDownloader:
             if callable(close):
                 close()
 
-    def revalidate_primary(
+    def revalidate_primary(  # noqa: PLR0912
         self,
         code: str,
         url: str,
@@ -347,6 +347,7 @@ class ImageDownloader:
         current_hash: str = "",
         etag: str = "",
         last_modified: str = "",
+        staging_dir: str | Path | None = None,
     ) -> dict[str, str | bool]:
         """Realiza GET condicional y repara solo si los bytes/metadata lo requieren."""
         self._validate_url(url)
@@ -416,9 +417,24 @@ class ImageDownloader:
                     **metadata,
                 }
 
-            path = self._store_verified_body(code, body, extension, image_hash)
+            if staging_dir is not None:
+                target_dir = resolve_data_path(staging_dir)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                target = target_dir / (
+                    f"{self._safe_code(code)}-{uuid4().hex}{extension}"
+                )
+                with target.open("xb") as stream:
+                    stream.write(body)
+                if self.hash_file(target) != image_hash:
+                    target.unlink(missing_ok=True)
+                    raise RuntimeError("La verificación SHA-256 de la descarga falló.")
+                path = to_data_relative_path(target)
+                status_value = "staged"
+            else:
+                path = self._store_verified_body(code, body, extension, image_hash)
+                status_value = "downloaded"
             return {
-                "status": "downloaded",
+                "status": status_value,
                 "image_path": path,
                 "image_hash": image_hash,
                 **metadata,

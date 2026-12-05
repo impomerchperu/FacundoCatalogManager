@@ -76,6 +76,32 @@ def test_scraping_runner_marks_full_mode_for_run_all():
     assert service._scraping_mode == "full"
 
 
+def test_scraping_runner_does_not_sync_when_public_category_listing_is_missing(
+    tmp_path, monkeypatch,
+):
+    timing_log = tmp_path / "scraping_timing.log"
+    monkeypatch.setattr(scraping_runner, "TIMING_LOG", timing_log)
+
+    class FakeScrapingService:
+        def sync_categories(self, categories, progress_callback=None):
+            raise AssertionError("The catalog must not be modified")
+
+    class FakeCategoryService:
+        def scrape_all(self):
+            return []
+
+    runner = ScrapingRunner(
+        FakeScrapingService(), category_service=FakeCategoryService(),
+    )
+
+    with pytest.raises(RuntimeError, match="listado público de categorías"):
+        runner.run_all()
+
+    assert "public_category_listing_missing" in timing_log.read_text(
+        encoding="utf-8",
+    )
+
+
 def test_scraping_runner_filters_enabled_categories_for_run_all_without_full_prune():
     captured = {}
 

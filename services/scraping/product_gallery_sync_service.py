@@ -101,6 +101,9 @@ class ProductGallerySyncService:
         return results
 
     def _sync_product(self, product, existing=None):  # noqa: PLR0912
+        if callable(getattr(self.review_service, "stage_candidates", None)):
+            return self._sync_product_for_review(product, existing)
+
         initial_image_state = {
             field: str(getattr(product, field, "") or "")
             for field in ("image_url", "image_path", "image_hash")
@@ -481,6 +484,151 @@ class ProductGallerySyncService:
             self._register_gallery_review(product, new_options)
         return product
 
+    def _sync_product_for_review(self, product, existing):
+        """Keep accepted images; stage new source images for explicit approval."""
+        review_service = self.review_service
+        assert review_service is not None
+        existing_gallery = [
+            dict(image)
+            for image in list(getattr(existing, "gallery_images", []) or [])
+            if isinstance(image, dict)
+        ]
+        candidates = self._normalize_candidates(self._candidate_source(product, existing))
+        source_urls = {
+            str(url or "").strip().casefold()
+            for url in list(getattr(product, "source_gallery_urls", []) or [])
+            if str(url or "").strip()
+        }
+        source_verified = bool(
+            getattr(product, "source_gallery_verified", False) and source_urls
+        )
+        if source_verified:
+            reconcile = getattr(review_service, "reconcile_gallery_source", None)
+            if callable(reconcile):
+                reconcile(str(product.code), source_urls)
+
+        if existing is None:
+            product.image_url = ""
+            product.image_path = ""
+            product.image_hash = ""
+        else:
+            # A different source gallery is evidence for review, not approval
+            # to remove the currently accepted image or gallery entries.
+            validated_same_primary = all(
+                str(getattr(product, field, "") or "")
+                == str(getattr(existing, field, "") or "")
+                for field in ("image_url", "image_path", "image_hash")
+            )
+            for field in (
+                "image_url", "image_path", "image_hash",
+            ):
+                setattr(product, field, str(getattr(existing, field, "") or ""))
+            if not validated_same_primary:
+                for field in (
+                    "image_etag", "image_last_modified", "image_checked_at",
+                ):
+                    setattr(product, field, str(getattr(existing, field, "") or ""))
+
+        products_root = resolve_data_path(IMAGE_PRODUCTS_DIR)
+        primary_path = self._canonicalize_primary(
+            product, existing_gallery, products_root,
+        )
+        product.gallery_images = self._canonicalize_existing_gallery(
+            product, existing_gallery, primary_path, products_root,
+        )
+        known_urls = {
+            str(item.get("url", "") or "").strip().casefold()
+            for item in product.gallery_images
+            if str(item.get("url", "") or "").strip()
+        }
+        known_urls.add(str(getattr(product, "image_url", "") or "").strip().casefold())
+        pending_primary = str(
+            getattr(product, "pending_primary_image_url", "") or ""
+        ).strip().casefold()
+        if not pending_primary and str(getattr(product, "image_candidates_source", "") or "").casefold() == "detail" and candidates:
+            pending_primary = str(candidates[0].get("url", "") or "").strip().casefold()
+        new_candidates = [
+            {**candidate,
+             "source_page_url": str(getattr(product, "url", "") or ""),
+             "extraction_source": "gallery",
+             "source_primary": bool(pending_primary and
+                 str(candidate.get("url", "") or "").strip().casefold()
+                 == pending_primary)}
+            for candidate in candidates
+            if str(candidate.get("url", "") or "").strip().casefold()
+            not in known_urls
+            and not bool(candidate.get("generic"))
+        ]
+        if not new_candidates:
+            return product
+
+        staged = review_service.stage_candidates(
+            self.image_downloader,
+            str(product.code),
+            new_candidates,
+        )
+        known_hashes = {
+            str(item.get("image_hash", "") or "")
+            for item in product.gallery_images
+            if str(item.get("image_hash", "") or "")
+        }
+        fingerprint_urls = urls_requiring_visual_fingerprint(
+            [
+                *(str(item.get("url", "") or "") for item in product.gallery_images),
+                *(str(option.get("url", "") or "") for option in staged),
+            ]
+        )
+        accepted_fingerprints = [
+            build_visual_fingerprint(
+                resolve_data_path(str(item.get("image_path", "") or "")),
+                str(item.get("url", "") or ""),
+            )
+            for item in product.gallery_images
+            if str(item.get("url", "") or "").strip().casefold()
+            in fingerprint_urls
+        ]
+        options = []
+        for option in staged:
+            image_hash = str(option.get("hash", "") or "")
+            url = str(option.get("url", "") or "").strip()
+            staged_fingerprint = (
+                build_visual_fingerprint(
+                    resolve_data_path(str(option.get("path", "") or "")),
+                    url,
+                )
+                if url.casefold() in fingerprint_urls
+                else None
+            )
+            redundant_variant = any(
+                is_generated_resolution_duplicate(accepted, staged_fingerprint)
+                and accepted is not None
+                and staged_fingerprint is not None
+                and staged_fingerprint.area <= accepted.area
+                for accepted in accepted_fingerprints
+            )
+            if image_hash in known_hashes or redundant_variant:
+                review_service.discard_staged(
+                    str(option.get("path", "") or "")
+                )
+                continue
+            options.append(option)
+            known_hashes.add(image_hash)
+        if options:
+            first = options[0]
+            review_service.register_candidate(
+                code=str(product.code),
+                product_name=str(getattr(product, "name", "") or ""),
+                current_path=str(getattr(product, "image_path", "") or ""),
+                current_hash=str(getattr(product, "image_hash", "") or ""),
+                current_url=str(getattr(product, "image_url", "") or ""),
+                candidate_path=str(first.get("path", "") or ""),
+                candidate_hash=str(first.get("hash", "") or ""),
+                candidate_url=str(first.get("url", "") or ""),
+                candidate_options=options,
+                kind="gallery",
+            )
+        return product
+
     @staticmethod
     def _canonicalize_primary(product, existing_gallery, products_root):
         raw_path = str(getattr(product, "image_path", "") or "").strip()
@@ -531,15 +679,47 @@ class ProductGallerySyncService:
         primary_url = str(getattr(product, "image_url", "") or "").strip()
         source_items = [dict(item) for item in existing_gallery]
         if primary_path is not None and primary_path.is_file():
-            source_items.insert(
-                0,
-                {
-                    "url": primary_url,
-                    "image_path": str(primary_path),
-                    "position": 1,
-                    "source": "primary",
-                },
+            primary_hash = str(getattr(product, "image_hash", "") or "").strip()
+            matching_index = next(
+                (
+                    index
+                    for index, item in enumerate(source_items)
+                    if str(item.get("image_path", item.get("path", "")) or "").strip()
+                    and resolve_data_path(
+                        str(item.get("image_path", item.get("path", "")))
+                    ).is_file()
+                    and (
+                        (
+                            primary_url
+                            and str(item.get("url", "") or "").strip().casefold()
+                            == primary_url.casefold()
+                        )
+                        or resolve_data_path(
+                            str(item.get("image_path", item.get("path", "")))
+                        ) == primary_path
+                        or (
+                            primary_hash
+                            and str(item.get("image_hash", item.get("hash", "")) or "")
+                            == primary_hash
+                        )
+                    )
+                ),
+                None,
             )
+            if matching_index is not None:
+                # Preserve provenance (including manually approved images)
+                # when the primary is already represented in the gallery.
+                source_items.insert(0, source_items.pop(matching_index))
+            else:
+                source_items.insert(
+                    0,
+                    {
+                        "url": primary_url,
+                        "image_path": str(primary_path),
+                        "position": 1,
+                        "source": "primary",
+                    },
+                )
 
         for image in source_items:
             raw_path = str(image.get("image_path", image.get("path", "")) or "").strip()
@@ -802,13 +982,29 @@ class ProductGallerySyncService:
                 # page's product-specific evidence, its ordered gallery is
                 # authoritative. Do not append historical URLs absent from it.
 
+            product.source_gallery_urls = [
+                str(candidate.get("url", "") or "").strip()
+                for candidate in page_candidates
+                if isinstance(candidate, dict)
+                and bool(candidate.get("gallery_container"))
+                and str(candidate.get("url", "") or "").strip()
+            ]
+            code_getter = getattr(self.product_extractor, "extract_code", None)
+            product.source_gallery_verified = bool(
+                callable(code_getter)
+                and product.source_gallery_urls
+                and str(code_getter(soup) or "").strip().casefold()
+                == product_code.casefold()
+            )
             if page_gallery:
                 product.image_candidates = page_gallery
                 product.image_candidates_source = "detail"
                 page_primary_url = str(
                     page_gallery[0].get("url", "") or ""
                 ).strip()
-                if page_primary_url:
+                if page_primary_url and not callable(
+                    getattr(self.review_service, "stage_candidates", None)
+                ):
                     product.image_url = page_primary_url
                 return page_gallery
 

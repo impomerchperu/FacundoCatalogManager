@@ -36,6 +36,9 @@ class Product:
     image_checked_at: str = ""
     description_html: str = ""
     description_is_authoritative: bool = False
+    # Transient source evidence used only while synchronizing the catalog.
+    source_gallery_urls: list[str] = field(default_factory=list, repr=False, compare=False)
+    source_gallery_verified: bool = field(default=False, repr=False, compare=False)
 
     @property
     def id(self) -> int | None:

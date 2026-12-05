@@ -42,6 +42,28 @@ class Product:
         self.content_hash = ""
 
 
+def test_verified_gallery_preserves_fresh_primary_image_validation():
+    existing = Product("FB-1102", "Producto", 10)
+    existing.image_url = "https://site.test/primary.webp"
+    existing.image_path = "data/images/products/FB-1102/FB-1102-01.webp"
+    existing.image_hash = "same-hash"
+    existing.image_etag = '"old"'
+    existing.image_checked_at = "2026-11-18T00:00:00+00:00"
+    incoming = Product("FB-1102", "Producto", 10)
+    incoming.image_url = existing.image_url
+    incoming.image_path = existing.image_path
+    incoming.image_hash = existing.image_hash
+    incoming.image_etag = '"new"'
+    incoming.image_checked_at = "2026-11-26T00:00:00+00:00"
+    incoming.source_gallery_verified = True
+
+    CatalogSyncService._preserve_existing_image_state(existing, incoming)
+
+    assert incoming.image_url == existing.image_url
+    assert incoming.image_etag == '"new"'
+    assert incoming.image_checked_at == "2026-11-26T00:00:00+00:00"
+
+
 def test_catalog_sync_creates_new_product():
     repository = InMemoryCatalogRepository()
     service = CatalogSyncService(repository, ProductDiffService())
@@ -76,6 +98,104 @@ def test_catalog_sync_keeps_published_prose_from_selected_detail_source():
     assert stored is not None
     assert stored.description == incoming.description
     assert stored.description_html == incoming.description_html
+
+
+def test_verified_gallery_change_preserves_accepted_image_until_review(
+    tmp_path, monkeypatch,
+):
+    import scrapers.images.product_image_storage as storage_module
+
+    monkeypatch.setattr(
+        catalog_sync_module,
+        "resolve_data_path",
+        lambda value: Path(value) if Path(value).is_absolute() else tmp_path / value,
+    )
+    monkeypatch.setattr(
+        catalog_sync_module, "IMAGE_PRODUCTS_DIR", tmp_path / "data/images/products",
+    )
+    monkeypatch.setattr(
+        storage_module,
+        "to_data_relative_path",
+        lambda value: str(Path(value).resolve().relative_to(tmp_path)).replace("\\", "/"),
+    )
+    repository = InMemoryCatalogRepository()
+    existing = Product("FB-4900", "Producto", 10)
+    existing.image_url = "https://site.test/old.webp"
+    existing.image_path = "data/images/products/FB-4900/FB-4900-01.webp"
+    saved = tmp_path / existing.image_path
+    saved.parent.mkdir(parents=True)
+    payload = image_bytes("WEBP", (30, 40, 50))
+    saved.write_bytes(payload)
+    existing.image_hash = hashlib.sha256(payload).hexdigest()
+    existing.gallery_images = [{
+        "url": existing.image_url,
+        "image_path": existing.image_path,
+        "image_hash": existing.image_hash,
+        "position": 1,
+    }]
+    repository.save(existing)
+
+    incoming = Product("FB-4900", "Producto", 10)
+    incoming.source_gallery_urls = ["https://site.test/new.webp"]
+    incoming.source_gallery_verified = True
+    cleaned_after_commit = []
+
+    def cleanup():
+        stored = repository.get("FB-4900")
+        cleaned_after_commit.append((stored.image_path, stored.gallery_images))
+        return []
+
+    result = CatalogSyncService(
+        repository, ProductDiffService(), image_cleanup=cleanup,
+    ).sync([incoming], prune_missing=False)
+
+    stored = repository.get("FB-4900")
+    assert result.processed == 1
+    assert stored.image_url == existing.image_url
+    assert stored.image_path == existing.image_path
+    assert [image["url"] for image in stored.gallery_images] == [existing.image_url]
+    assert all(path == existing.image_path for path, _gallery in cleaned_after_commit)
+
+
+def test_consolidation_preserves_accepted_gallery_pending_review():
+    first = Product("FB-4901", "Producto", 10, category="A")
+    first.image_url = "https://site.test/old.webp"
+    first.image_path = "data/images/products/FB-4901/old.webp"
+    first.gallery_images = [{
+        "url": first.image_url,
+        "image_path": first.image_path,
+        "position": 1,
+    }]
+    second = Product("FB-4901", "Producto", 10, category="B")
+    second.source_gallery_urls = ["https://site.test/new.webp"]
+    second.source_gallery_verified = True
+
+    merged = CatalogSyncService.consolidate_products([first, second])[0]
+
+    assert merged.source_gallery_verified
+    assert merged.image_path == first.image_path
+    assert merged.gallery_images == first.gallery_images
+
+
+def test_verified_gallery_keeps_published_image_after_sync_failure():
+    existing = Product("FB-4902", "Producto", 10)
+    existing.image_url = "https://site.test/published.webp"
+    existing.image_path = "data/images/products/FB-4902/published.webp"
+    existing.image_hash = "published-hash"
+    existing.gallery_images = [{
+        "url": existing.image_url,
+        "image_path": existing.image_path,
+        "image_hash": existing.image_hash,
+        "position": 1,
+    }]
+    incoming = Product("FB-4902", "Producto", 10)
+    incoming.source_gallery_urls = [existing.image_url]
+    incoming.source_gallery_verified = True
+
+    CatalogSyncService._preserve_existing_image_state(existing, incoming)
+
+    assert incoming.image_path == existing.image_path
+    assert incoming.gallery_images == existing.gallery_images
 
 
 def test_catalog_sync_replaces_old_detail_with_valid_published_prose():

@@ -44,6 +44,10 @@ class ScrapedProduct:
     image_checked_at: str = ""
     description_html: str = ""
     description_is_authoritative: bool = False
+    # Verified gallery provenance is transient; catalog sync uses it to remove
+    # old images that are no longer published on the product page.
+    source_gallery_urls: list[str] = field(default_factory=list, repr=False, compare=False)
+    source_gallery_verified: bool = field(default=False, repr=False, compare=False)
 
     def __setattr__(self, name, value):
         object.__setattr__(self, name, value)

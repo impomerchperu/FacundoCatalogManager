@@ -96,6 +96,35 @@ def test_revalidate_primary_versions_changed_bytes_without_overwriting_active_fi
     assert result["image_etag"] == '"revision-2"'
 
 
+def test_revalidate_primary_can_stage_changed_bytes_for_review(tmp_path, monkeypatch):
+    image = tmp_path / "P105" / "P105-01.jpg"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(JPEG_OLD)
+    staging = tmp_path / "review"
+    monkeypatch.setattr(
+        ImageDownloader,
+        "_request",
+        lambda self, url, headers: FakeResponse(
+            content=JPEG_NEW,
+            headers={"Content-Type": "image/jpeg"},
+            url=url,
+        ),
+    )
+
+    result = ImageDownloader(output_dir=tmp_path).revalidate_primary(
+        "P105",
+        "https://example.test/image.jpg",
+        current_path=str(image),
+        current_hash=hashlib.sha256(JPEG_OLD).hexdigest(),
+        staging_dir=staging,
+    )
+
+    assert result["status"] == "staged"
+    assert Path(str(result["image_path"])).parent == staging
+    assert Path(str(result["image_path"])).read_bytes() == JPEG_NEW
+    assert image.read_bytes() == JPEG_OLD
+
+
 def test_revalidate_primary_does_not_forward_validators_after_redirect(
     tmp_path,
     monkeypatch,

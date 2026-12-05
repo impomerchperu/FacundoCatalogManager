@@ -19,13 +19,15 @@ La aplicación usa `database/catalog.db` como fuente persistente del catálogo. 
 
 La aplicación publica el nombre y la versión mediante los metadatos estándar de `QApplication`; `VERSION` se incorpora también al bundle Windows. Una vez cargadas las filas, la búsqueda y los filtros de stock/categorías actúan sobre las filas existentes sin reconstruir la tabla completa.
 
+El exportador Excel incrusta únicamente imágenes locales del catálogo que no estén identificadas como placeholders; no descarga imágenes durante la exportación. Mantiene la resolución original y ajusta solo la visualización dentro de la celda. JPEG y PNG se incrustan sin alterar sus bytes; WebP se convierte a JPEG de calidad 95 sin submuestreo de color, o a PNG cuando tiene transparencia.
+
 ## Scraping FULL
 
-Una ejecución FULL válida debe cubrir las categorías descubiertas y alcanzar los totales publicados por esas categorías durante la ejecución. La corrida más reciente registrada en la BD original fue `521 / 518 / 3 / 24` (apariciones / únicos / multi-categoría / categorías), sin brechas. Las cifras anteriores `522/518/4` y `523/519/4` son snapshots históricos, no objetivos fijos. No mezclar bases ni forzar conteos históricos: valida cada FULL contra las métricas de esa misma corrida.
+Una ejecución FULL válida debe cubrir las categorías del listado público de la tienda y alcanzar los totales publicados por esas categorías durante la ejecución. La última corrida comprobada en la BD local, historial `264` del 30/11/2026, registró `535 / 524 / 11 / 25` (apariciones / únicos / multi-categoría / categorías), cobertura completa y cero errores. Estos conteos son una observación de esa corrida, no objetivos fijos; valida cada FULL contra sus propias métricas.
 
 Una ejecución válida debe mantener `coverage_complete=1`, `coverage_gap=0` y cero errores invalidantes. Una ejecución incompleta o inconsistente no debe utilizarse para hacer un prune destructivo del catálogo persistido. La reconciliación de bootstrap selecciona la ejecución FULL exitosa más reciente que además sea consistente con sus métricas y sus ocurrencias reales.
 
-La configuración de concurrencia consolidada en `main` es:
+La configuración de concurrencia actual del proyecto es:
 
 - Categorías: `12` workers.
 - Detalle: `24` workers.
@@ -33,12 +35,24 @@ La configuración de concurrencia consolidada en `main` es:
 - JetSmartFilters HTTP: `8` de concurrencia.
 - JetSmartFilters page workers: `2`.
 - Sincronización de imágenes: `16` workers.
-- Páginas de galería: `12` workers; en 16 fichas reales, 12 promedió 5,88 s frente a 7,46 s con 8 y 6,09 s con 16, con los 16 códigos y 17 candidatos de galería conservados, sin errores ni reintentos.
+- Páginas de galería: `12` workers; en 16 fichas reales, 12 promedió 5,88 s frente a 7,46 s con 8 y 6,09 s con 16, con los 16 códigos y 17 candidatos de galería conservados, sin errores ni reintentos. La prueba posterior con 24 workers no redujo el tiempo de una FULL con caché vigente.
 - Archivos de galería ya canónicos: se omite el escaneo repetido de imágenes hermanas; en 64 productos/112 referencias, a 12 workers bajó de 3,90 s a 0,81 s y conservó todos los hashes.
 - Extracción de imágenes desde páginas de detalle: en 518 páginas cacheadas, el extractor específico mantuvo los mismos candidatos que el extractor completo (0 diferencias) y bajó ese componente de 28,15 s a 1,35 s.
 - Validación de imágenes durante una corrida: reutiliza verificaciones por archivo sin conservar resultados entre corridas. En la BD local, 518 productos y 1.050 archivos válidos, la normalización de catálogo bajó de 26,04 s a 2,10 s; no cambió productos en memoria ni archivos.
 
+Las imágenes nuevas y las versiones con bytes distintos quedan en la cola de revisión; no se publican automáticamente. Logos, placeholders y archivos prácticamente blancos tampoco se incorporan automáticamente. Las imágenes ya aceptadas en la BD se conservan hasta que una revisión apruebe su cambio. Una respuesta fallida, incompleta o sin galería verificable también conserva las imágenes existentes.
+
+Cada ejecución consulta las páginas individuales en el sitio sin un plazo de vigencia local. Si una consulta de ficha falla o devuelve HTML vacío, la ejecución no aplica los cambios del catálogo; no presenta HTML antiguo como recién verificado. La copia se reutiliza durante la misma corrida para evitar repetir una solicitud a la misma página y permanece en SQLite para auditoría y una futura validación condicional. Como el sitio actualmente no publica `ETag` ni `Last-Modified` en esas fichas, cada ejecución deberá descargar su HTML completo.
+
 El valor de 24 workers de detalle se seleccionó tras benchmarks controlados en el sitio real. Los ensayos de categorías no demostraron una mejora reproducible al bajar de 12 a 8 workers; por eso se conserva `12 / 24 / 28`. La corrida FULL previa al último conjunto de optimizaciones, historial `256`, tardó 168,82 s. Con el diff actual, la FULL `257` terminó en 118,68 s: **50,14 s menos (29,7 %)**, con 24 categorías, 521 apariciones, 518 productos únicos, cobertura completa, cero errores y 518 productos sin cambios. `gallery_sync` bajó de 54,88 s a 13,43 s y `catalog_sync` de 26,63 s a 2,68 s. El mayor trabajo pendiente es la latencia variable del sitio: en #257 hubo 35 solicitudes HTTP, 14 duraron al menos 10 s y la más lenta tardó 21,17 s; no se aumenta la concurrencia de categorías sin un benchmark controlado que demuestre una mejora estable.
+
+La FULL del 17/11/2026, historial `258` en la BD original, tardó 239,31 s con cobertura completa (`521 / 518 / 3 / 24`), 94 productos actualizados y cero errores HTTP. A diferencia de la #257, la caché de páginas de detalle había vencido: se validaron por red 189 fichas durante la extracción y 329 fichas de galería, además de una revalidación especial. Las 518 entradas de caché carecen de `ETag` y `Last-Modified`; el sitio respondió HTTP 200 a todas, sin 304.
+
+La FULL `259` del 17/11/2026 terminó en 287,27 s, con la misma cobertura completa, 41 actualizados y cero errores. La caché seguía vigente: las 189 fichas de extracción y 329 de galería se sirvieron localmente. Frente a la FULL `257`, también con caché vigente, el listado pasó de 58,55 a 131,23 s y la extracción de 26,27 a 94,99 s; el tiempo HTTP de categorías fue similar (298,35 frente a 312,67 s acumulados). También subieron los tiempos de imágenes primarias (17,29 a 31,40 s) y galería (13,43 a 25,04 s); la comparación entre corridas no permite atribuirlos solo a la concurrencia. Como 24 workers de galería no demostraron una mejora en esta FULL, se restauró el valor de 12. En una reproducción local de 48 fichas cacheadas, el análisis HTML tardó 7,12 s en serie y 17,51 s con 24 hilos; con el ajuste de análisis serializado, esas 48 fichas se extrajeron en 6,78 s y conservaron sus códigos. Las solicitudes HTTP de detalle siguen concurrentes.
+
+La siguiente FULL tras reiniciar `app.py` terminó en 92,49 s (`run_id=9e6687c41b374278b84a6c61d6c0e8c5`), con 12 workers de galería confirmados en el log, 24 categorías, 521 apariciones, 518 productos únicos, cobertura completa, cero brechas y cero errores. Los 518 productos quedaron sin cambios. La extracción de detalles bajó a 15,94 s, el listado a 46,21 s, imágenes primarias a 14,67 s y galería a 12,09 s. La corrida inmediatamente anterior tardó 283,70 s y todavía registró 24 workers de galería: usó una instancia abierta antes del cambio. La mejora de la nueva FULL es real, aunque la variación simultánea de listado, imágenes y sincronización impide atribuir toda la reducción al ajuste de análisis HTML.
+
+La FULL `264` tardó 250,87 s frente a 623,80 s de la `263`. Ambas cubrieron las 25 categorías y 524 productos únicos publicados en esas ejecuciones. En la `264` se comprobaron 524 imágenes principales y 1.056 referencias de galería con archivos existentes; las 20 fichas cuya galería solo publicaba imágenes genéricas conservaron las imágenes aceptadas. La latencia sigue dependiendo de la respuesta del sitio y debe medirse por corrida.
 
 ## Stock por color
 

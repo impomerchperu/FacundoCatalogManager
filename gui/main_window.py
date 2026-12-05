@@ -1,4 +1,5 @@
 import sqlite3
+from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QThread, QTimer, Signal
@@ -41,6 +42,7 @@ from controllers.product_controller import ProductController
 from gui.product_table import ProductImageDelegate, ProductTable
 from gui.scraping_dialog import ScrapingDialog
 from gui.workers.catalog_bootstrap_worker import CatalogBootstrapWorker
+from gui.workers.catalog_export_worker import CatalogExportWorker
 from gui.workers.catalog_load_worker import CatalogLoadWorker
 from models.product import Product
 from services.product_search import (
@@ -434,6 +436,9 @@ class MainWindow(QMainWindow):
         self.catalog_bootstrap_blocked_buttons: list[QPushButton] = []
         self.catalog_load_thread: QThread | None = None
         self.catalog_load_worker: CatalogLoadWorker | None = None
+        self.catalog_export_thread: QThread | None = None
+        self.catalog_export_worker: CatalogExportWorker | None = None
+        self.catalog_export_running = False
         self.image_review_button: QPushButton | None = None
         self.image_review_poll_timer = QTimer(self)
         self.image_review_poll_timer.setInterval(700)
@@ -1763,6 +1768,13 @@ class MainWindow(QMainWindow):
             raise ValueError("Formato de exportación no válido.")
 
         normalized_format = str(format_name).strip().casefold()
+        if self.catalog_export_running:
+            QMessageBox.information(
+                self,
+                "Exportar catálogo",
+                "Ya hay una exportación en curso.",
+            )
+            return False
         label, default_name, file_filter = export_spec
         filename, _ = QFileDialog.getSaveFileName(
             self,
@@ -1773,43 +1785,62 @@ class MainWindow(QMainWindow):
         if not filename:
             return False
 
-        if normalized_format == "excel":
-            from exporters.excel_exporter import ExcelExporter
-
-            ExcelExporter.export(products, filename)
-        elif normalized_format == "csv":
-            from exporters.csv_exporter import CSVExporter
-
-            CSVExporter.export(products, filename)
-        else:
-            from exporters.pdf_exporter import PDFExporter
-
-            PDFExporter.export(products, filename)
+        self._start_catalog_export(normalized_format, products, filename)
         return True
 
-    def export_pdf(self) -> None:
-        from exporters.pdf_exporter import PDFExporter
+    def _start_catalog_export(
+        self,
+        format_name: str,
+        products: list[Product],
+        filename: str,
+    ) -> None:
+        # The dialog owns the selected list; freeze it before its close and
+        # before any table edits can affect the background export.
+        selected_products = deepcopy(products)
+        thread = QThread(self)
+        worker = CatalogExportWorker(format_name, selected_products, filename)
+        worker.moveToThread(thread)
 
-        filename, _ = QFileDialog.getSaveFileName(
+        self.catalog_export_thread = thread
+        self.catalog_export_worker = worker
+        self.catalog_export_running = True
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._catalog_export_finished)
+        worker.error.connect(self._catalog_export_error)
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._cleanup_catalog_export)
+        label = "Excel" if format_name == "excel" else format_name.upper()
+        self.statusBar().showMessage(f"Exportando {label} en segundo plano…")
+        thread.start()
+
+    def _catalog_export_finished(self, format_name: str, filename: str) -> None:
+        label = "Excel" if format_name == "excel" else format_name.upper()
+        self.statusBar().showMessage(f"Exportación de {label} exitosa.", 10000)
+        QMessageBox.information(
             self,
-            "Guardar PDF",
-            "catalogo.pdf",
-            "PDF (*.pdf)",
+            f"Exportar {label}",
+            f"Exportación exitosa.\n{filename}",
         )
-        if filename:
-            PDFExporter.export(self.controller.get_products(), filename)
+
+    def _catalog_export_error(self, format_name: str, message: str) -> None:
+        label = "Excel" if format_name == "excel" else format_name.upper()
+        self.statusBar().showMessage(f"No se pudo exportar el {label}.", 10000)
+        QMessageBox.critical(self, f"Exportar {label}", message)
+
+    def _cleanup_catalog_export(self) -> None:
+        if self.catalog_export_thread is not None:
+            self.catalog_export_thread.deleteLater()
+        self.catalog_export_worker = None
+        self.catalog_export_thread = None
+        self.catalog_export_running = False
+
+    def export_pdf(self) -> None:
+        self._export_selected_format("pdf", self.controller.get_products())
 
     def export_csv(self) -> None:
-        from exporters.csv_exporter import CSVExporter
-
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            "Guardar CSV",
-            "catalogo.csv",
-            "CSV (*.csv)",
-        )
-        if filename:
-            CSVExporter.export(self.controller.get_products(), filename)
+        self._export_selected_format("csv", self.controller.get_products())
 
     def _set_initial_window_geometry(self) -> None:
         initial_width = (
@@ -1842,6 +1873,14 @@ class MainWindow(QMainWindow):
         thread.wait()
 
     def closeEvent(self, event) -> None:
+        if self.catalog_export_running:
+            event.ignore()
+            QMessageBox.information(
+                self,
+                "Exportar catálogo",
+                "La exportación sigue en curso. Espere a que termine para cerrar la aplicación.",
+            )
+            return
         if self.scraping_dialog is not None:
             self.scraping_dialog.close()
         if self.history_dialog is not None:

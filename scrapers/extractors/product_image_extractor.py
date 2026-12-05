@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 
 class ProductImageExtractor:
@@ -22,9 +22,6 @@ class ProductImageExtractor:
     _SRCSET_ATTRIBUTES = ("data-srcset", "srcset")
     _GENERIC_IMAGE_MARKERS = (
         "placeholder",
-        "woocommerce-placeholder",
-        "site-logo",
-        "wordpress-logo",
         "agotado",
         "ausente",
         "no-image",
@@ -33,13 +30,20 @@ class ProductImageExtractor:
         "sin_imagen",
         "default-image",
         "default_image",
-        "logo",
+        "box-product",
+        "proximo",
+        "nuevo-producto",
+    )
+    _GENERIC_LOGO_PREFIXES = (
+        "logo-",
+        "logo_",
+        "site-logo",
+        "wordpress-logo",
         "brand-",
         "brand_",
         "marca-",
         "marca_",
-        "box-product",
-        "proximo",
+        "logotipo-facundo",
     )
 
     @classmethod
@@ -317,19 +321,32 @@ class ProductImageExtractor:
 
     @classmethod
     def is_generic_asset(cls, value) -> bool:
-        text = str(value or "").casefold()
-        filename = text.rsplit("/", 1)[-1].split("?", 1)[0]
-        return any(
-            marker in f"{filename} {text}"
-            for marker in cls._GENERIC_IMAGE_MARKERS
-        )
+        filename = unquote(urlsplit(str(value or "").replace("\\", "/")).path)
+        filename = filename.rsplit("/", 1)[-1].casefold()
+        return cls._generic_filename(filename)
 
     @classmethod
     def _looks_generic(cls, filename, context="") -> bool:
-        text = f"{filename} {context}".casefold()
-        if context in {"logo", "site logo", "wordpress", "ausente", "sin imagen"}:
-            return True
-        return any(marker in text for marker in cls._GENERIC_IMAGE_MARKERS)
+        normalized_context = cls._normalize_text(context)
+        return cls._generic_filename(filename) or normalized_context in {
+            "logo",
+            "site logo",
+            "wordpress",
+            "logo facundo",
+            "logo de importaciones facundo",
+            "logo de la tienda",
+            "ausente",
+            "sin imagen",
+        }
+
+    @classmethod
+    def _generic_filename(cls, filename) -> bool:
+        text = unquote(str(filename or "")).casefold()
+        return (
+            any(marker in text for marker in cls._GENERIC_IMAGE_MARKERS)
+            or text.startswith(cls._GENERIC_LOGO_PREFIXES)
+            or text in {"logo.png", "logo.jpg", "logo.jpeg", "logo.webp"}
+        )
 
     @staticmethod
     def _has_gallery_class(value) -> bool:

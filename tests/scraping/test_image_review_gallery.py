@@ -54,6 +54,439 @@ def _patch_paths(monkeypatch, tmp_path):
     return staging_dir, products_dir
 
 
+def test_new_gallery_image_requires_acceptance_before_catalog_changes(
+    monkeypatch, tmp_path,
+):
+    import hashlib
+
+    staging_dir, _products_dir = _patch_paths(monkeypatch, tmp_path)
+    staged = staging_dir / "new.webp"
+    staged.parent.mkdir(parents=True)
+    payload = image_bytes("WEBP", (20, 50, 90))
+    staged.write_bytes(payload)
+    product = Product(code="FB-4010", name="Producto", gallery_images=[])
+    service = ImageReviewService(FakeRepository(product))
+    option = {
+        "url": "https://site.test/uploads/FB-4010-new.webp",
+        "path": "image_review_staging/new.webp",
+        "hash": hashlib.sha256(payload).hexdigest(),
+        "generic": False,
+        "gallery": True,
+    }
+    service.register_candidate(
+        code=product.code,
+        product_name=product.name,
+        current_path="",
+        current_hash="",
+        current_url="",
+        candidate_path=option["path"],
+        candidate_hash=option["hash"],
+        candidate_url=option["url"],
+        candidate_options=[option],
+        kind="gallery",
+    )
+
+    assert product.gallery_images == []
+    review_id = service.pending()[0]["id"]
+    service.apply_selection(review_id, "accept_gallery")
+    result = service.finalize_selected([review_id])
+
+    assert result[0]["added"] == 1
+    assert [image["url"] for image in product.gallery_images] == [option["url"]]
+    assert product.image_url == option["url"]
+    assert not staged.exists()
+
+
+def test_gallery_delete_old_primary_applies_all_nonexcluded_new_images(
+    monkeypatch, tmp_path,
+):
+    import hashlib
+
+    staging_dir, products_dir = _patch_paths(monkeypatch, tmp_path)
+    code = "FB-2200"
+    old_path = products_dir / code / "old.webp"
+    old_path.parent.mkdir(parents=True)
+    old_path.write_bytes(image_bytes("WEBP", (15, 25, 35)))
+    old_url = "https://site.test/placeholder.webp"
+    product = Product(
+        code=code, name="Producto", image_path=f"data/images/products/{code}/old.webp",
+        image_url=old_url,
+        gallery_images=[{"url": old_url, "image_path": f"data/images/products/{code}/old.webp"}],
+    )
+    service = ImageReviewService(FakeRepository(product))
+    staging_dir.mkdir(parents=True)
+    options = []
+    for index, color in enumerate([(50, 60, 70), (80, 90, 100), (110, 120, 130)]):
+        path = staging_dir / f"new-{index}.webp"
+        payload = image_bytes("WEBP", color)
+        path.write_bytes(payload)
+        options.append({
+            "url": f"https://site.test/{code}-{index}.webp",
+            "path": f"image_review_staging/new-{index}.webp",
+            "hash": hashlib.sha256(payload).hexdigest(),
+            "generic": False, "source_primary": index == 0,
+        })
+    service.register_candidate(
+        code=code, product_name=product.name,
+        current_path=product.image_path, current_hash="", current_url=old_url,
+        candidate_path=options[0]["path"], candidate_hash=options[0]["hash"],
+        candidate_url=options[0]["url"], candidate_options=options, kind="gallery",
+    )
+    review_id = service.pending()[0]["id"]
+    service.apply_selection(review_id, "delete")
+    service.exclude_candidate(review_id, options[2]["path"])
+    assert product.image_url == old_url
+
+    service.finalize_selected([review_id])
+
+    assert product.image_url == options[0]["url"]
+    assert [image["url"] for image in product.gallery_images] == [
+        options[0]["url"], options[1]["url"],
+    ]
+    assert old_url not in [image["url"] for image in product.gallery_images]
+
+
+def test_gallery_selection_keeps_delete_decision_and_other_new_images(
+    monkeypatch, tmp_path,
+):
+    import hashlib
+
+    staging_dir, products_dir = _patch_paths(monkeypatch, tmp_path)
+    code = "FB-2201"
+    old_path = products_dir / code / "old.webp"
+    old_path.parent.mkdir(parents=True)
+    old_path.write_bytes(image_bytes("WEBP", (15, 25, 35)))
+    old_url = "https://site.test/placeholder.webp"
+    product = Product(
+        code=code, name="Producto", image_path=f"data/images/products/{code}/old.webp",
+        image_url=old_url,
+        gallery_images=[{"url": old_url, "image_path": f"data/images/products/{code}/old.webp"}],
+    )
+    service = ImageReviewService(FakeRepository(product))
+    staging_dir.mkdir(parents=True)
+    options = []
+    for index, color in enumerate([(50, 60, 70), (80, 90, 100)]):
+        path = staging_dir / f"new-{index}.webp"
+        payload = image_bytes("WEBP", color)
+        path.write_bytes(payload)
+        options.append({
+            "url": f"https://site.test/{code}-{index}.webp",
+            "path": f"image_review_staging/new-{index}.webp",
+            "hash": hashlib.sha256(payload).hexdigest(),
+            "generic": False, "source_primary": index == 0,
+        })
+    service.register_candidate(
+        code=code, product_name=product.name,
+        current_path=product.image_path, current_hash="", current_url=old_url,
+        candidate_path=options[0]["path"], candidate_hash=options[0]["hash"],
+        candidate_url=options[0]["url"], candidate_options=options, kind="gallery",
+    )
+    review_id = service.pending()[0]["id"]
+    service.apply_selection(review_id, "candidate", options[1]["path"])
+    service.apply_selection(review_id, "delete")
+    selected = service.pending()[0]
+    assert selected["selected_action"] == "candidate"
+    assert selected["remove_current"] is True
+
+    service.finalize_selected([review_id])
+
+    assert product.image_url == options[1]["url"]
+    assert {image["url"] for image in product.gallery_images} == {
+        options[0]["url"], options[1]["url"],
+    }
+    assert old_url not in [image["url"] for image in product.gallery_images]
+
+
+def test_legacy_gallery_delete_does_not_promote_an_alternative(
+    monkeypatch, tmp_path,
+):
+    import hashlib
+
+    staging_dir, products_dir = _patch_paths(monkeypatch, tmp_path)
+    code = "FB-2204"
+    old_path = products_dir / code / "old.webp"
+    old_path.parent.mkdir(parents=True)
+    old_path.write_bytes(image_bytes("WEBP", (15, 25, 35)))
+    old_url = "https://site.test/placeholder.webp"
+    product = Product(
+        code=code, name="Producto", image_path=f"data/images/products/{code}/old.webp",
+        image_url=old_url,
+        gallery_images=[{"url": old_url, "image_path": f"data/images/products/{code}/old.webp"}],
+    )
+    service = ImageReviewService(FakeRepository(product))
+    staging_dir.mkdir(parents=True)
+    path = staging_dir / "alternative.webp"
+    payload = image_bytes("WEBP", (50, 60, 70))
+    path.write_bytes(payload)
+    option = {
+        "url": f"https://site.test/{code}-2.webp",
+        "path": "image_review_staging/alternative.webp",
+        "hash": hashlib.sha256(payload).hexdigest(),
+        "generic": False,
+    }
+    service.register_candidate(
+        code=code, product_name=product.name,
+        current_path=product.image_path, current_hash="", current_url=old_url,
+        candidate_path=option["path"], candidate_hash=option["hash"],
+        candidate_url=option["url"], candidate_options=[option], kind="gallery",
+    )
+    review_id = service.pending()[0]["id"]
+    service.apply_selection(review_id, "delete")
+    service.finalize_selected([review_id])
+
+    assert product.image_path == ""
+    assert [image["url"] for image in product.gallery_images] == [option["url"]]
+
+
+def test_pending_gallery_can_gain_missing_primary_without_losing_selection(
+    monkeypatch, tmp_path,
+):
+    import hashlib
+
+    staging_dir, _products_dir = _patch_paths(monkeypatch, tmp_path)
+    staging_dir.mkdir(parents=True)
+    alternative = staging_dir / "alternative.webp"
+    alternative_payload = image_bytes("WEBP", (50, 60, 70))
+    alternative.write_bytes(alternative_payload)
+    product = Product(code="FB-2204", name="Producto")
+    service = ImageReviewService(FakeRepository(product))
+    option = {
+        "url": "https://site.test/FB-2204-2.webp",
+        "path": "image_review_staging/alternative.webp",
+        "hash": hashlib.sha256(alternative_payload).hexdigest(),
+        "generic": False,
+    }
+    service.register_candidate(
+        code=product.code, product_name=product.name,
+        current_path="", current_hash="", current_url="",
+        candidate_path=option["path"], candidate_hash=option["hash"],
+        candidate_url=option["url"], candidate_options=[option], kind="gallery",
+    )
+    review_id = service.pending()[0]["id"]
+    service.apply_selection(review_id, "delete")
+    service.exclude_candidate(review_id, option["path"])
+
+    class Downloader:
+        def download_staged(self, code, url, staging):
+            assert code == product.code
+            assert url == "https://site.test/FB-2204.webp"
+            destination = Path(staging) / "primary.webp"
+            destination.write_bytes(image_bytes("WEBP", (80, 90, 100)))
+            return "image_review_staging/primary.webp"
+
+    assert service.add_source_primary_to_pending_gallery(
+        review_id, Downloader(), "https://site.test/FB-2204.webp",
+        "https://site.test/producto/FB-2204/",
+    )
+    pending = service.pending()[0]
+    assert [item["url"] for item in pending["candidate_options"]] == [
+        "https://site.test/FB-2204.webp", option["url"],
+    ]
+    assert pending["candidate_options"][0]["source_primary"] is True
+    assert pending["selected_action"] == "accept_gallery"
+    assert pending["remove_current"] is True
+    assert pending["excluded_options"] == [option["path"]]
+
+
+def test_primary_candidate_is_not_lost_when_gallery_supersedes_replacement(
+    monkeypatch, tmp_path,
+):
+    import hashlib
+
+    staging_dir, _products_dir = _patch_paths(monkeypatch, tmp_path)
+    staged = staging_dir / "primary.webp"
+    staged.parent.mkdir(parents=True)
+    payload = image_bytes("WEBP", (20, 50, 90))
+    staged.write_bytes(payload)
+    image_hash = hashlib.sha256(payload).hexdigest()
+    product = Product(code="FB-1102", name="Producto nuevo")
+    service = ImageReviewService(FakeRepository(product))
+    service.begin_batch()
+    option = {
+        "url": "https://site.test/uploads/primary.webp",
+        "path": "image_review_staging/primary.webp",
+        "hash": image_hash,
+        "generic": False,
+    }
+    for kind in ("replacement", "gallery"):
+        service.register_candidate(
+            code=product.code,
+            product_name=product.name,
+            current_path="", current_hash="", current_url="",
+            candidate_path=option["path"],
+            candidate_hash=option["hash"],
+            candidate_url=option["url"],
+            candidate_options=[option], kind=kind,
+        )
+
+    records = service.available()
+    assert len(records) == 1
+    assert records[0]["kind"] == "gallery"
+    assert staged.is_file()
+    observations = service._read_observations()
+    assert any(
+        entry.get("kind") == "replacement"
+        and entry.get("review_state") == "observed_not_queued"
+        and entry.get("not_queued_reason") == "superseded"
+        for entry in observations
+    )
+    assert any(
+        entry.get("kind") == "gallery"
+        and entry.get("review_state") == "queued"
+        for entry in observations
+    )
+
+
+def test_gallery_pass_reuses_primary_candidate_download_from_same_batch(
+    monkeypatch, tmp_path,
+):
+    import hashlib
+
+    staging_dir, _products_dir = _patch_paths(monkeypatch, tmp_path)
+    staged = staging_dir / "primary.webp"
+    staged.parent.mkdir(parents=True)
+    payload = image_bytes("WEBP", (20, 50, 90))
+    staged.write_bytes(payload)
+    image_hash = hashlib.sha256(payload).hexdigest()
+    service = ImageReviewService(FakeRepository(None))
+    service.begin_batch()
+    option = {
+        "url": "https://site.test/uploads/primary.webp",
+        "path": "image_review_staging/primary.webp",
+        "hash": image_hash,
+        "generic": False,
+    }
+    service.register_candidate(
+        code="FB-1102", product_name="Producto nuevo",
+        current_path="", current_hash="", current_url="",
+        candidate_path=option["path"], candidate_hash=image_hash,
+        candidate_url=option["url"], candidate_options=[option],
+    )
+
+    class NoSecondDownload:
+        def download_staged(self, *_args):
+            raise AssertionError("The same candidate was downloaded twice")
+
+    reused = service.stage_candidates(NoSecondDownload(), "FB-1102", [option])
+
+    assert len(reused) == 1
+    assert reused[0]["path"] == option["path"]
+    assert reused[0]["hash"] == image_hash
+
+
+def test_new_gallery_candidates_download_concurrently_in_source_order(
+    monkeypatch, tmp_path,
+):
+    from threading import Barrier
+
+    _patch_paths(monkeypatch, tmp_path)
+    barrier = Barrier(3)
+
+    class ConcurrentDownloader:
+        def download_staged(self, _code, url, staging_dir):
+            index = int(url.rsplit("-", 1)[-1].split(".")[0])
+            barrier.wait(timeout=2)
+            path = Path(staging_dir) / f"candidate-{index}.webp"
+            path.write_bytes(image_bytes("WEBP", (index * 40, 50, 90)))
+            return path.relative_to(tmp_path).as_posix()
+
+    service = ImageReviewService(FakeRepository(None))
+    candidates = [
+        {"url": f"https://site.test/image-{index}.webp"}
+        for index in (1, 2, 3)
+    ]
+
+    staged = service.stage_candidates(
+        ConcurrentDownloader(), "FB-1102", candidates,
+    )
+
+    assert [option["url"] for option in staged] == [
+        candidate["url"] for candidate in candidates
+    ]
+
+
+def test_aborted_batch_discards_staged_gallery_image(monkeypatch, tmp_path):
+    import hashlib
+
+    staging_dir, _products_dir = _patch_paths(monkeypatch, tmp_path)
+    staged = staging_dir / "aborted.webp"
+    staged.parent.mkdir(parents=True)
+    payload = image_bytes("WEBP", (20, 50, 90))
+    staged.write_bytes(payload)
+    product = Product(code="FB-4011", name="Producto")
+    service = ImageReviewService(FakeRepository(product))
+    batch_id = service.begin_batch()
+    option = {
+        "url": "https://site.test/uploads/FB-4011.webp",
+        "path": "image_review_staging/aborted.webp",
+        "hash": hashlib.sha256(payload).hexdigest(),
+        "generic": False,
+    }
+    service.register_candidate(
+        code=product.code,
+        product_name=product.name,
+        current_path="",
+        current_hash="",
+        current_url="",
+        candidate_path=option["path"],
+        candidate_hash=option["hash"],
+        candidate_url=option["url"],
+        candidate_options=[option],
+        kind="gallery",
+    )
+
+    service.discard_batch(batch_id)
+
+    assert service.pending() == []
+    assert not staged.exists()
+
+
+def test_verified_source_retires_unpublished_pending_gallery_candidates(
+    monkeypatch, tmp_path,
+):
+    import hashlib
+
+    staging_dir, _products_dir = _patch_paths(monkeypatch, tmp_path)
+    staging_dir.mkdir(parents=True)
+    product = Product(code="FB-4012", name="Producto")
+    service = ImageReviewService(FakeRepository(product))
+    options = []
+    for index in (1, 2):
+        payload = image_bytes("WEBP", (index * 20, 50, 90))
+        staged = staging_dir / f"candidate-{index}.webp"
+        staged.write_bytes(payload)
+        options.append({
+            "url": f"https://site.test/uploads/FB-4012-{index}.webp",
+            "path": f"image_review_staging/candidate-{index}.webp",
+            "hash": hashlib.sha256(payload).hexdigest(),
+            "generic": False,
+        })
+    service.register_candidate(
+        code=product.code,
+        product_name=product.name,
+        current_path="",
+        current_hash="",
+        current_url="",
+        candidate_path=options[0]["path"],
+        candidate_hash=options[0]["hash"],
+        candidate_url=options[0]["url"],
+        candidate_options=options,
+        kind="gallery",
+    )
+
+    service.reconcile_gallery_source(product.code, {options[1]["url"]})
+
+    pending = service.pending()
+    assert len(pending) == 1
+    assert pending[0]["candidate_url"] == options[1]["url"]
+    assert not (staging_dir / "candidate-1.webp").exists()
+
+    service.reconcile_gallery_source(product.code, set())
+
+    assert service.pending() == []
+    assert not (staging_dir / "candidate-2.webp").exists()
+
+
 def test_image_review_keeps_manual_only_record_pending(
     monkeypatch,
     tmp_path,

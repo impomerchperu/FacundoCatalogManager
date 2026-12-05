@@ -255,9 +255,15 @@ def test_gallery_primary_selection_does_not_replace_its_candidate_card():
     alternative = dialog.table.cellWidget(0, 3)
     card = alternative.layout().itemAt(0).widget()
     image = card.layout().itemAt(0).widget()
+    current = dialog.table.cellWidget(0, 2)
+    current_image = current.layout().itemAt(0).widget().layout().itemAt(0).widget()
 
     assert isinstance(image, _ImageChoiceLabel)
     assert image.property("image_path") == "image_review_staging/FB-100-new.webp"
+    assert "3px solid #1675e8" in image.styleSheet()
+    assert str(current_image.property("image_path")).replace("\\", "/").endswith(
+        "data/images/products/FB-100/old.webp",
+    )
     dialog.close()
 
 

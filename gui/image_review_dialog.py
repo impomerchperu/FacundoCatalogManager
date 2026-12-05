@@ -388,6 +388,8 @@ class ImageReviewDialog(QDialog):
                     lambda rid=str(record["id"]), selected=option_path:
                     self._remove_candidate(rid, selected),
                     f"Alternativa {index}. {description}",
+                    selected=is_gallery and selected_action == "candidate"
+                    and option_path == selected_path,
                 )
             container.add_widget(card)
         return container
@@ -398,7 +400,7 @@ class ImageReviewDialog(QDialog):
             record.get("selected_action", "") or ""
         ).strip().casefold()
         marked_for_removal = bool(record.get("remove_current")) or selected_action == "delete"
-        show_removal = marked_for_removal and selected_action not in {"candidate", "manual"}
+        show_removal = marked_for_removal and selected_action != "manual"
 
         container = QWidget()
         layout = QVBoxLayout(container)
@@ -493,6 +495,7 @@ class ImageReviewDialog(QDialog):
         tooltip: str,
         *,
         existing_label: _ImageChoiceLabel | None = None,
+        selected: bool = False,
     ) -> QWidget:
         card = QWidget()
         grid = QGridLayout(card)
@@ -500,6 +503,12 @@ class ImageReviewDialog(QDialog):
         grid.setSpacing(0)
 
         label = existing_label or self._thumbnail_label(path_value, tooltip)
+        if selected:
+            label.setStyleSheet(
+                "QLabel { background-color: #ffffff;"
+                " border: 3px solid #1675e8; color: #173f6d; }"
+            )
+            label.setToolTip("Seleccionada como nueva imagen principal.")
         label._callback = on_select
         grid.addWidget(label, 0, 0)
 
@@ -558,7 +567,14 @@ class ImageReviewDialog(QDialog):
         selected_path = str(
             record.get("selected_path", "") or ""
         ).strip()
-        if selected_action in {"candidate", "manual"} and selected_path:
+        if (
+            selected_action in {"candidate", "manual"}
+            and selected_path
+            and not (
+                selected_action == "candidate"
+                and str(record.get("kind", "replacement")) == "gallery"
+            )
+        ):
             return resolve_data_path(selected_path)
         return resolve_data_path(
             str(record.get("current_path", "") or "")

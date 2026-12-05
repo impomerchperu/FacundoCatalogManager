@@ -227,6 +227,40 @@ def test_image_review_dialog_apply_accepts_new_product_gallery():
     dialog.close()
 
 
+def test_image_review_dialog_applies_gallery_with_existing_primary():
+    _qapp()
+    service = FakeReviewService()
+    service.records[0]["kind"] = "gallery"
+    service.records[0]["current_path"] = "data/images/products/FB-100/old.webp"
+    dialog = ImageReviewDialog(service=service)
+
+    dialog.apply_button.click()
+
+    assert service.selection_calls == [("review-1", "accept_gallery", None)]
+    assert service.finalize_calls == [["review-1"]]
+    dialog.close()
+
+
+def test_gallery_primary_selection_does_not_replace_its_candidate_card():
+    _qapp()
+    service = FakeReviewService()
+    service.records[0]["kind"] = "gallery"
+    service.records[0]["current_path"] = "data/images/products/FB-100/old.webp"
+    dialog = ImageReviewDialog(service=service)
+
+    service.apply_selection(
+        "review-1", "candidate", "image_review_staging/FB-100-new.webp",
+    )
+    dialog.reload()
+    alternative = dialog.table.cellWidget(0, 3)
+    card = alternative.layout().itemAt(0).widget()
+    image = card.layout().itemAt(0).widget()
+
+    assert isinstance(image, _ImageChoiceLabel)
+    assert image.property("image_path") == "image_review_staging/FB-100-new.webp"
+    dialog.close()
+
+
 def test_image_review_dialog_apply_commits_selected_records_only():
     _qapp()
     service = FakeReviewService()

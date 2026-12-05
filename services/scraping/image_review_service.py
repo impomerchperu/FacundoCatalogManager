@@ -216,6 +216,7 @@ class ImageReviewService:
                     "extraction_source": str(
                         candidate.get("extraction_source", "") or ""
                     ),
+                    "source_primary": bool(candidate.get("source_primary", False)),
                 }
 
         if len(unique_items) < 2:
@@ -224,6 +225,64 @@ class ImageReviewService:
         # shared semaphore keeps total image HTTP concurrency bounded.
         with ThreadPoolExecutor(max_workers=min(4, len(unique_items))) as executor:
             return [item for item in executor.map(stage_one, unique_items) if item]
+
+    def add_source_primary_to_pending_gallery(
+        self,
+        review_id: str,
+        downloader: ImageDownloader,
+        source_url: str,
+        source_page_url: str,
+    ) -> bool:
+        """Complete an older review without losing its alternatives or decisions."""
+        with self._lock:
+            record = self._find_available_record(self._read(), review_id)
+            if str(record.get("kind", "")) != "gallery":
+                raise ValueError("La revisión no corresponde a una galería.")
+            if any(
+                str(option.get("url", "") or "").strip().casefold()
+                == source_url.strip().casefold()
+                for option in list(record.get("candidate_options", []) or [])
+            ):
+                return False
+            code = str(record.get("code", "") or "")
+        staged = self.stage_candidates(downloader, code, [{
+            "url": source_url,
+            "source_page_url": source_page_url,
+            "extraction_source": "gallery",
+            "source_primary": True,
+        }])
+        if not staged or bool(staged[0].get("generic")):
+            if staged:
+                self.discard_staged(str(staged[0].get("path", "") or ""))
+            raise ValueError("La nueva imagen principal no es válida.")
+        option = staged[0]
+        path = str(option.get("path", "") or "")
+        stored = False
+        try:
+            with self._lock:
+                records = self._read()
+                record = self._find_available_record(records, review_id)
+                if str(record.get("kind", "")) != "gallery":
+                    raise ValueError("La revisión ya no corresponde a una galería.")
+                if any(
+                    str(item.get("url", "") or "").strip().casefold()
+                    == source_url.strip().casefold()
+                    for item in list(record.get("candidate_options", []) or [])
+                ):
+                    return False
+                record["candidate_options"] = [
+                    option, *list(record.get("candidate_options", []) or []),
+                ]
+                record["candidate_path"] = path
+                record["candidate_hash"] = str(option.get("hash", "") or "")
+                record["candidate_url"] = source_url
+                record["updated_at"] = self._now()
+                self._write(records)
+                stored = True
+                return True
+        finally:
+            if not stored:
+                self.discard_staged(path)
 
 
     @staticmethod
@@ -925,6 +984,7 @@ class ImageReviewService:
                         "gallery": bool(
                             option.get("gallery", normalized_kind == "gallery")
                         ),
+                        "source_primary": bool(option.get("source_primary", False)),
                     }
                 )
             if not options and not allow_manual_only:
@@ -1375,6 +1435,7 @@ class ImageReviewService:
                     record.pop("selected_action", None)
                     record.pop("selected_path", None)
                     record.pop("selected_url", None)
+                    record.pop("remove_current", None)
                     record["updated_at"] = self._now()
                     changed = True
             if changed:
@@ -1408,6 +1469,19 @@ class ImageReviewService:
         manual_path: str | Path | None,
     ) -> None:
         normalized = str(action or "").strip().casefold()
+        is_gallery = str(record.get("kind", "replacement")) == "gallery"
+        if is_gallery and normalized == "delete":
+            record["remove_current"] = True
+            if str(record.get("selected_action", "") or "") not in {"candidate", "manual"}:
+                record["selected_action"] = "accept_gallery"
+                record["selected_path"] = ""
+                record["selected_url"] = ""
+            record["updated_at"] = self._now()
+            return
+        if is_gallery and normalized == "keep":
+            record["remove_current"] = False
+        if is_gallery and normalized == "dismiss_gallery":
+            record["remove_current"] = False
         if str(record.get("kind", "replacement")) == "gallery" and normalized in {
             "accept_gallery",
             "dismiss_gallery",
@@ -1636,6 +1710,10 @@ class ImageReviewService:
             if str(value).strip()
         }
         action = str(record.get("selected_action", "") or "").strip().casefold()
+        remove_current = bool(record.get("remove_current")) or action == "delete"
+        if action in {"", "keep", "delete"}:
+            # Older pending reviews stored deletion as the sole action.
+            action = "accept_gallery"
         if action == "dismiss_gallery":
             # Legacy records refer to images that were already published.
             # New candidates live in review staging and have no DB entry yet.
@@ -1654,6 +1732,24 @@ class ImageReviewService:
                 not in excluded
             )
         ]
+        if remove_current:
+            old_path = str(getattr(product, "image_path", "") or "").strip().casefold()
+            old_url = str(getattr(product, "image_url", "") or "").strip().casefold()
+            old_hash = str(getattr(product, "image_hash", "") or "").strip().casefold()
+            product.gallery_images = [
+                image for image in product.gallery_images
+                if not (
+                    (old_path and str(image.get("image_path", "") or "").strip().casefold() == old_path)
+                    or (old_url and str(image.get("url", "") or "").strip().casefold() == old_url)
+                    or (old_hash and str(image.get("image_hash", "") or "").strip().casefold() == old_hash)
+                )
+            ]
+            product.image_path = ""
+            product.image_hash = ""
+            product.image_url = ""
+            product.image_etag = ""
+            product.image_last_modified = ""
+            product.image_checked_at = ""
 
         if action in {"candidate", "manual"}:
             applied = self._apply_selected_image(
@@ -1680,7 +1776,7 @@ class ImageReviewService:
             result = {
                 "code": product.code,
                 "action": action or "gallery",
-                "changed": bool(excluded),
+                "changed": bool(excluded or remove_current),
             }
             file_state = {
                 "destination": None,
@@ -1689,11 +1785,12 @@ class ImageReviewService:
             }
 
         created_gallery_paths: list[Path] = []
-        if action == "accept_gallery":
+        if action in {"accept_gallery", "candidate", "manual"}:
             added = self._append_reviewed_gallery_options(
                 record, product, excluded, created_gallery_paths,
+                allow_fallback_primary=not remove_current,
             )
-            result["changed"] = bool(added or excluded)
+            result["changed"] = bool(added or excluded or remove_current or result.get("changed"))
             result["added"] = added
         product.gallery_images = self._normalize_identifiable_gallery(
             product,
@@ -1711,7 +1808,15 @@ class ImageReviewService:
         product: Product,
         excluded: set[str],
         created_paths: list[Path],
+        *,
+        allow_fallback_primary: bool = True,
     ) -> int:
+        has_source_primary = any(
+            bool(option.get("source_primary"))
+            and str(option.get("path", "") or "").strip().casefold() not in excluded
+            and not bool(option.get("generic"))
+            for option in list(record.get("candidate_options", []) or [])
+        )
         existing_urls = {
             str(image.get("url", "") or "").strip().casefold()
             for image in list(getattr(product, "gallery_images", []) or [])
@@ -1760,7 +1865,11 @@ class ImageReviewService:
                 "source": "reviewed-gallery",
             }
             product.gallery_images.append(item)
-            if not str(getattr(product, "image_path", "") or "").strip():
+            if (
+                not str(getattr(product, "image_path", "") or "").strip()
+                and (bool(option.get("source_primary"))
+                     or (allow_fallback_primary and not has_source_primary))
+            ):
                 product.image_url = url
                 product.image_path = stored_path
                 product.image_hash = stored_hash

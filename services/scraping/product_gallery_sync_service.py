@@ -545,19 +545,18 @@ class ProductGallerySyncService:
         pending_primary = str(
             getattr(product, "pending_primary_image_url", "") or ""
         ).strip().casefold()
+        if not pending_primary and str(getattr(product, "image_candidates_source", "") or "").casefold() == "detail" and candidates:
+            pending_primary = str(candidates[0].get("url", "") or "").strip().casefold()
         new_candidates = [
             {**candidate,
              "source_page_url": str(getattr(product, "url", "") or ""),
-             "extraction_source": "gallery"}
+             "extraction_source": "gallery",
+             "source_primary": bool(pending_primary and
+                 str(candidate.get("url", "") or "").strip().casefold()
+                 == pending_primary)}
             for candidate in candidates
             if str(candidate.get("url", "") or "").strip().casefold()
             not in known_urls
-            and (
-                existing is None
-                or not str(getattr(existing, "image_path", "") or "").strip()
-                or str(candidate.get("url", "") or "").strip().casefold()
-                != pending_primary
-            )
             and not bool(candidate.get("generic"))
         ]
         if not new_candidates:

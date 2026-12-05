@@ -178,6 +178,55 @@ def test_new_product_gallery_review_includes_its_primary_image(
     ] == [primary, additional]
 
 
+@pytest.mark.parametrize("has_pending_primary", [False, True])
+def test_existing_product_gallery_review_includes_new_source_primary(
+    monkeypatch, tmp_path, has_pending_primary,
+):
+    import services.scraping.product_gallery_sync_service as module
+
+    monkeypatch.setattr(
+        module, "resolve_data_path",
+        lambda value: Path(value) if Path(value).is_absolute() else tmp_path / value,
+    )
+    monkeypatch.setattr(module, "IMAGE_PRODUCTS_DIR", Path("data/images/products"))
+    old_path = tmp_path / "data/images/products/FB-2200/old.webp"
+    old_path.parent.mkdir(parents=True)
+    old_path.write_bytes(image_bytes("WEBP", (20, 30, 40)))
+    existing = Product(
+        code="FB-2200", name="Producto",
+        image_url="https://site.test/placeholder.webp",
+        image_path="data/images/products/FB-2200/old.webp",
+    )
+    review = FakeReviewService(FakeRepository([existing]))
+    review.stage_candidates = lambda _downloader, _code, candidates: [
+        {
+            **candidate,
+            "path": f"image_review_staging/{index}.webp",
+            "hash": f"hash-{index}",
+        }
+        for index, candidate in enumerate(candidates, start=1)
+    ]
+    primary = "https://site.test/FB-2200.webp"
+    additional = "https://site.test/FB-2200-2.webp"
+    product = ScrapedProduct(code="FB-2200", name="Producto")
+    if has_pending_primary:
+        product.pending_primary_image_url = primary
+    product.image_candidates_source = "detail"
+    product.image_candidates = [
+        {**_candidate(primary, 1), "gallery_container": True},
+        {**_candidate(additional, 2), "gallery_container": True},
+    ]
+
+    ProductGallerySyncService(
+        browser=object(), product_extractor=object(),
+        image_downloader=object(), review_service=review,
+    ).sync_products([product])
+
+    options = review.registered[0]["candidate_options"]
+    assert [item["url"] for item in options] == [primary, additional]
+    assert [item["source_primary"] for item in options] == [True, False]
+
+
 def test_gallery_review_keeps_fresh_primary_validation_metadata(
     monkeypatch, tmp_path,
 ):

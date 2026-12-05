@@ -337,7 +337,11 @@ class ImageReviewDialog(QDialog):
         ).strip().casefold()
         selected_path = str(record.get("selected_path", "") or "").strip()
         current_path = str(record.get("current_path", "") or "").strip()
-        if selected_action == "candidate" and selected_path:
+        is_gallery = (
+            str(record.get("kind", "replacement")).strip().casefold()
+            == "gallery"
+        )
+        if not is_gallery and selected_action == "candidate" and selected_path:
             for index, option in enumerate(options):
                 if str(option.get("path", "") or "").strip() == selected_path:
                     options[index] = {
@@ -356,10 +360,6 @@ class ImageReviewDialog(QDialog):
             container.add_widget(label)
             return container
 
-        is_gallery = (
-            str(record.get("kind", "replacement")).strip().casefold()
-            == "gallery"
-        )
         for index, option in enumerate(options, start=1):
             option_path = str(option.get("path", "") or "").strip()
             is_current = bool(option.get("current"))
@@ -367,7 +367,8 @@ class ImageReviewDialog(QDialog):
                 "Imagen actual anterior."
                 if is_current
                 else (
-                    "Detectada en la galería."
+                    ("Nueva principal publicada." if option.get("source_primary")
+                     else "Detectada en la galería.")
                     if is_gallery
                     else "Detectada en la tarjeta."
                 )
@@ -396,6 +397,8 @@ class ImageReviewDialog(QDialog):
         selected_action = str(
             record.get("selected_action", "") or ""
         ).strip().casefold()
+        marked_for_removal = bool(record.get("remove_current")) or selected_action == "delete"
+        show_removal = marked_for_removal and selected_action not in {"candidate", "manual"}
 
         container = QWidget()
         layout = QVBoxLayout(container)
@@ -403,17 +406,17 @@ class ImageReviewDialog(QDialog):
         layout.setSpacing(4)
 
         image_label = self._thumbnail_label(
-            "" if selected_action == "delete" else str(path),
+            "" if show_removal else str(path),
             "Imagen actual. Haga clic para elegir una imagen del archivo.",
             fixed_size=self.THUMBNAIL_SIZE,
         )
-        if selected_action == "delete":
+        if show_removal:
             image_label.setText("Marcada para eliminar")
 
         def current_action() -> None:
             self._choose_manual(str(record["id"]))
         image_card = self._image_card(
-            "" if selected_action == "delete" else str(path),
+            "" if show_removal else str(path),
             current_action,
             lambda rid=str(record["id"]): self._remove_current(rid),
             "Imagen actual. Haga clic para elegir una imagen del archivo.",
@@ -539,7 +542,6 @@ class ImageReviewDialog(QDialog):
         if (
             str(record.get("kind", "replacement")).strip().casefold()
             == "gallery"
-            and not str(record.get("current_path", "") or "").strip()
             and any(
                 not bool(option.get("generic", False))
                 for option in list(record.get("candidate_options", []) or [])
